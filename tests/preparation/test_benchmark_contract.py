@@ -105,6 +105,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedVarlenGather": 1,
     },
     "components.compressed_mla": {"PreparedCompressedCacheWriter": 1},
+    "components.dense_epilogues": {"PreparedFusedActDown:self.act_plan": 1},
     "components.embedding": {"PreparedEmbedding": 1},
     "components.fp8_indexer": {"PreparedFP8Indexer:self.query_plan": 1},
     "components.gated_delta": {"PreparedGDN:self.fused_verify_plan": 1},
@@ -121,13 +122,22 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "MegaAttentionDecoder:op_plan": 1,
     },
     "components.megamoe": {"PreparedMegaMoe": 1},
-    "components.mhc": {"PreparedMHCPost": 1},
+    "components.mhc": {
+        "PreparedMHCCombineNormMXFP8": 1,
+        "PreparedMHCPost": 1,
+    },
     "components.mlp": {
         "PreparedMLP:self.activation_plan": 1,
         "PreparedUngatedMLP:self.activation_plan": 1,
     },
-    "components.moe": {"PreparedRouter": 1},
-    "components.paged_attention": {"PreparedPagedKVWriter": 1},
+    "components.moe": {
+        "PreparedMoeCombineNorm": 1,
+        "PreparedRouter": 1,
+    },
+    "components.paged_attention": {
+        "PreparedFusedRoPENVFP4KVWriter": 1,
+        "PreparedPagedKVWriter": 1,
+    },
     "components.paged_tma": {"PreparedTma": 1},
     "components.peer_record_gather": {"PreparedPeerRecordGather": 1},
     "components.rms_norm": {"PreparedTorchRMSNorm": 1},

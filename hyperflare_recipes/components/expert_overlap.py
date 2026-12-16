@@ -164,7 +164,8 @@ def _run_shared_expert(
 
     gate_up, intermediate, projected = outputs[:3]
     fused_down = is_fused_swiglu_down_plan(plans[1])
-    if not fused_down and plans[-1] == 0:
+    fused_act_down = scale_kinds[1] in (4, 5)
+    if not fused_down and not fused_act_down and plans[-1] == 0:
         raise ValueError("missing shared-expert activation plan")
     with torch.cuda.stream(auxiliary):
         project(source, 0, gate_up)
@@ -183,6 +184,45 @@ def _run_shared_expert(
                 stream=auxiliary,
                 streamk_workspace=sk_ws,
             )
+        elif fused_act_down:
+            from b12x import gemm
+            from b12x.preparation.types import plan_from_handle
+
+            bases = encoded[encoding_offsets[1]:encoding_offsets[2]]
+            oai_kwargs = (
+                {"swiglu_limit": limit}
+                if (activation != "relu2" and limit != float("inf"))
+                else {}
+            )
+            if scale_kinds[1] == 4:
+                from b12x.quantization import nvfp4
+
+                nvfp4.run_fused_act(
+                    plan=plan_from_handle(quantizers[1]),
+                    x=gate_up,
+                    fp4_out=bases[0],
+                    scale_out=bases[1],
+                    global_scale=activation_scales[1],
+                    **oai_kwargs,
+                )
+                gemm.nvfp4_mm_bases(
+                    bases[0], bases[1], weights[1], scales[1], gains[1],
+                    projected, workspace, plan=plan_from_handle(plans[1]),
+                )
+            else:
+                from b12x.quantization import mxfp8
+
+                mxfp8.run_fused_act(
+                    plan=plan_from_handle(quantizers[1]),
+                    x=gate_up,
+                    q_out=bases[0],
+                    scale_out=bases[1],
+                    **oai_kwargs,
+                )
+                gemm.mxfp8_mm_bases(
+                    bases[0], bases[1], weights[1], scales[1],
+                    projected, workspace, plan=plan_from_handle(plans[1]),
+                )
         else:
             if activation == "relu2":
                 torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
@@ -577,13 +617,28 @@ class ConcurrentSharedExpert:
         self.weights, self.scales, self.gains, self.activation_scales, self.scale_kinds = [], [], [], [], []
         self.bound_encoded = []
         self.encoding_offsets = [0]
-        for projection in self.projections:
+        self.quantizers = [0] * len(self.projections)
+        for index, projection in enumerate(self.projections):
             if projection.bias is not None:
                 raise ValueError("shared-expert overlap requires unbiased projections")
             if getattr(projection, "is_fused_swiglu_down", False):
                 values, scales = projection.parts[:2]
                 gain, activation_scale, kind = None, None, "none"
                 self.bound_encoded.extend(projection.encoded_bases)
+            elif getattr(projection, "is_fused_act_down", False):
+                if projection.activation == "swigluoai" and (
+                    projection.swiglu_alpha not in (None, 1.702)
+                    or projection.swiglu_beta not in (None, 1.0)
+                ):
+                    raise ValueError(
+                        "shared-expert overlap does not support custom swigluoai alpha/beta overrides"
+                    )
+                values, scales = projection.parts[:2]
+                gain = projection.alpha
+                activation_scale = projection.activation_scale
+                kind = "fused_act_nvfp4" if projection.recipe == "nvfp4" else "fused_act_mxfp8"
+                self.bound_encoded.extend(projection.encoded_bases)
+                self.quantizers[index] = projection.act_plan.handle
             elif isinstance(projection, QuantizedProjection):
                 values, scales, gain, fp4 = _weight_parts(projection.weight)
                 if scales.dtype == torch.float8_e8m0fnu:
@@ -599,7 +654,9 @@ class ConcurrentSharedExpert:
             self.scales.append(scales)
             self.gains.append(gain)
             self.activation_scales.append(activation_scale)
-            self.scale_kinds.append(("none", "multiplier", "reciprocal", "block_fp8").index(kind))
+            self.scale_kinds.append(
+                ("none", "multiplier", "reciprocal", "block_fp8", "fused_act_nvfp4", "fused_act_mxfp8").index(kind)
+            )
             self.encoding_offsets.append(len(self.bound_encoded))
             for main_plan in self.parallel_plans:
                 workspace.register_parallel(main_plan, projection.plan)
@@ -607,7 +664,6 @@ class ConcurrentSharedExpert:
         self.plans = [projection.plan.handle for projection in self.projections] + [activation_handle]
         self.stream = workspace.auxiliary_stream if stream is None else stream
         self.stream_handle = self.stream.cuda_stream
-        self.quantizers = [0] * len(self.projections)
         self.fused_down_layout = None
         self.streamk_offset = 0
         self.streamk_nbytes = 0
@@ -653,6 +709,13 @@ class ConcurrentSharedExpert:
                 self.streamk_offset = 0
                 self.streamk_nbytes = sk_nbytes
                 sizes.append(sk_nbytes)
+            elif getattr(projection, "is_fused_act_down", False):
+                self.encoded_layouts.extend(projection.encoded_layout)
+                self.quantizers[index] = projection.act_plan.handle
+                self.weights[index], self.scales[index] = projection.parts[:2]
+                self.gains[index] = projection.alpha
+                self.activation_scales[index] = projection.activation_scale
+                sizes.append(projection.plan.memory_requirements().scratch_nbytes)
             else:
                 layout = getattr(projection, "encoded_layout", None)
                 if layout is not None:
@@ -719,6 +782,8 @@ class ConcurrentSharedExpert:
                             fill_mtail=not supports_swiglu_quant_mtail_127(),
                         )
                     )
+                elif getattr(projection, "is_fused_act_down", False):
+                    refreshed.extend(projection.encoded_bases)
             if refreshed:
                 self.bound_encoded = refreshed
 

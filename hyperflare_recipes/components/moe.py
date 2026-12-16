@@ -1106,3 +1106,164 @@ class PreparedRoutedExperts:
         return self.output
 
 
+def supports_fused_moe_combine_norm(
+    device=None,
+    *,
+    hidden_size: int | None = None,
+    top_k: int | None = None,
+    norm_dtype: str | None = "fp32",
+) -> bool:
+    """True when b12x exposes SM120 single-launch MoE combine + residual + RMSNorm."""
+    try:
+        from b12x.moe import combine_norm
+    except ImportError:
+        return False
+    if not getattr(combine_norm, "SUPPORTS_FUSED_MOE_COMBINE_NORM", False):
+        return False
+    if device is not None:
+        from hyperflare_recipes.components import sm103
+
+        dev = torch.device(device)
+        if dev.type == "cuda" and sm103.is_sm103(dev):
+            return False
+        if dev.type == "cuda" and not combine_norm.is_supported(dev):
+            return False
+    if hidden_size is not None and not (0 < int(hidden_size) <= 16384):
+        return False
+    if top_k is not None and not (2 <= int(top_k) <= 16):
+        return False
+    if norm_dtype not in (None, "fp32", "fp64"):
+        return False
+    return True
+
+
+class PreparedMoeCombineNorm:
+    """Single-launch SM120 MoE weighted unpermute + optional shared expert + residual + RMSNorm.
+
+    Replaces separate expert unpermute/combine, shared-expert add, residual add,
+    and post-MoE RMSNorm launches with ``b12x.moe.combine_norm`` (PDL-enabled).
+    """
+
+    def __init__(
+        self,
+        expert_outputs: torch.Tensor,
+        unpermute_indices: torch.Tensor,
+        expert_weights: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        session,
+        name: str,
+        shared_expert: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
+        norm_weight: torch.Tensor | None = None,
+        norm_dtype: str | None = "fp32",
+        eps: float = 1.0e-6,
+        use_pdl: bool = True,
+        fast_math: bool = False,
+    ) -> None:
+        from b12x.moe import combine_norm
+
+        if expert_outputs.ndim != 2 or unpermute_indices.ndim != 2:
+            raise ValueError("expert_outputs and unpermute_indices must be 2D tensors")
+        if norm_weight is not None:
+            record_numeric_tensor(norm_weight)
+        self.output = output
+        self.output_layout = (tuple(output.shape), output.stride(), output.dtype)
+        self.norm_weight = norm_weight
+        self.eps = float(eps)
+        self.has_shared_expert = shared_expert is not None
+        self.has_residual = residual is not None
+        self.norm_dtype = norm_dtype
+        self._bound_inputs = (
+            expert_outputs,
+            unpermute_indices,
+            expert_weights,
+            shared_expert,
+            residual,
+        )
+        self.plan = combine_norm.plan(
+            combine_norm.Caps(
+                device=expert_outputs.device,
+                hidden_size=int(expert_outputs.shape[1]),
+                top_k=int(unpermute_indices.shape[1]),
+                has_shared_expert=self.has_shared_expert,
+                has_residual=self.has_residual,
+                norm_dtype=norm_dtype,
+                norm_weight_dtype=norm_weight.dtype if norm_weight is not None else torch.bfloat16,
+                use_pdl=bool(use_pdl),
+                fast_math=bool(fast_math),
+            )
+        )
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            expert_outputs,
+                            unpermute_indices,
+                            expert_weights,
+                            output,
+                            shared_expert=shared_expert,
+                            residual=residual,
+                            norm_weight=norm_weight,
+                            eps=self.eps,
+                        ),
+                        output=output,
+                    ),
+                ),
+            ),
+        )
+
+    def functional(self):
+        """Release declaration buffers and accept inputs/outputs per forward invocation."""
+        self.output = None
+        self._bound_inputs = None
+        return self
+
+    def __call__(
+        self,
+        expert_outputs: torch.Tensor | None = None,
+        unpermute_indices: torch.Tensor | None = None,
+        expert_weights: torch.Tensor | None = None,
+        *,
+        shared_expert: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
+        norm_weight: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from b12x.moe import combine_norm
+
+        if self._bound_inputs is not None:
+            b_exp, b_idx, b_w, b_shared, b_res = self._bound_inputs
+            expert_outputs = b_exp if expert_outputs is None else expert_outputs
+            unpermute_indices = b_idx if unpermute_indices is None else unpermute_indices
+            expert_weights = b_w if expert_weights is None else expert_weights
+            shared_expert = b_shared if shared_expert is None else shared_expert
+            residual = b_res if residual is None else residual
+            out = self.output if output is None else output
+        else:
+            if expert_outputs is None or unpermute_indices is None or expert_weights is None:
+                raise ValueError(
+                    "functional PreparedMoeCombineNorm requires expert_outputs, unpermute_indices, and expert_weights"
+                )
+            if output is None:
+                shape, stride, dtype = self.output_layout
+                out = torch.empty_strided(shape, stride, dtype=dtype, device=expert_outputs.device)
+            else:
+                out = output
+        weight = self.norm_weight if norm_weight is None else norm_weight
+        return combine_norm.run(
+            self.plan,
+            expert_outputs,
+            unpermute_indices,
+            expert_weights,
+            out,
+            shared_expert=shared_expert,
+            residual=residual,
+            norm_weight=weight,
+            eps=self.eps,
+        )
+
+
