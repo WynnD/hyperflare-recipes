@@ -21,7 +21,12 @@ from b12x import gemm
 from b12x.gemm import blockscaled, wo_projection
 from b12x.preparation import PreparedCall, get_num_sm
 from b12x.preparation.types import plan_from_handle
-from b12x.quantization import mxfp8, nvfp4
+from b12x.quantization import mxfp8
+
+try:
+    from b12x.quantization import nvfp4
+except ImportError:
+    nvfp4 = None
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena, prime_owners, scratch_storage
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -42,9 +47,14 @@ DENSE_ROPE_MAX_ROWS_INDEX_Q = 128
 SWIGLU_QUANT_MIN_AUTO_ROWS = 29
 
 # In auto activation mode, M <= 80 admits SM120 NVFP4 A16 TC-GEMV candidates.
-# Beyond 80 rows (and in explicit quantized / native_dense_activations mode),
-# NVFP4 dense projections always quantize activations and benefit from fused act+NVFP4.
+# Beyond 80 rows, ungated relu2 NVFP4 wins across M >= 81 (1.06x-1.40x vs eager
+# relu2 + QuantizedProjection), while gated silu_and_mul / swigluoai NVFP4
+# regresses at M = 81..192 on dense FFN shapes (0.95x-1.00x) and crosses over to
+# consistent wins at M >= 256 (1.03x-1.09x vs hyperconnection.run_swiglu +
+# QuantizedProjection). Explicit quantized / native_dense_activations mode enables
+# fusion for all M >= 1.
 NVFP4_FUSED_ACT_MIN_AUTO_ROWS = 81
+NVFP4_FUSED_GATED_MIN_AUTO_ROWS = 256
 
 FUSED_SWIGLU_DOWN_COMPONENT = blockscaled.SWIGLU_DOWN_COMPONENT
 FusedSwiGLUDownQuery = blockscaled.SwiGLUDownQuery
@@ -1213,8 +1223,10 @@ def supports_fused_act_nvfp4_down(
     clamp_after_silu: bool = False,
 ) -> bool:
     """True when an MLP should fuse activation + NVFP4 quantization into ``nvfp4_mm_bases``."""
-    if not getattr(nvfp4, "SUPPORTS_FUSED_ACT_NVFP4", False) or not hasattr(
-        gemm, "nvfp4_mm_bases"
+    if (
+        nvfp4 is None
+        or not getattr(nvfp4, "SUPPORTS_FUSED_ACT_NVFP4", False)
+        or not hasattr(gemm, "nvfp4_mm_bases")
     ):
         return False
     if down_bias is not None or not isinstance(
@@ -1227,7 +1239,7 @@ def supports_fused_act_nvfp4_down(
         intermediate.device
     ):
         return False
-    if activation not in ("silu_and_mul", "gelu_and_mul", "swigluoai", "relu2"):
+    if activation not in ("silu_and_mul", "swigluoai", "relu2"):
         return False
     if activation in ("silu_and_mul", "swigluoai") and (
         not round_silu or clamp_after_silu
@@ -1268,7 +1280,12 @@ def supports_fused_act_nvfp4_down(
         session, "native_dense_activations", False
     )
     quantized_mode = activation_mode == "quantized" or native
-    if not quantized_mode and rows < NVFP4_FUSED_ACT_MIN_AUTO_ROWS:
+    min_auto_rows = (
+        NVFP4_FUSED_ACT_MIN_AUTO_ROWS
+        if activation == "relu2"
+        else NVFP4_FUSED_GATED_MIN_AUTO_ROWS
+    )
+    if not quantized_mode and rows < min_auto_rows:
         return False
     return True
 
@@ -1281,13 +1298,16 @@ def supports_fused_act_mxfp8_down(
     activation: str,
     activation_mode: str,
     down_bias,
+    activation_scale: torch.Tensor | None = None,
     session=None,
 ) -> bool:
-    """True when an MLP should fuse activation + MXFP8 quantization into ``mxfp8_mm_bases``."""
+    """True when an ungated MLP should fuse ReLU2 + MXFP8 quantization into ``mxfp8_mm_bases``."""
     if not getattr(mxfp8, "SUPPORTS_FUSED_ACT_MXFP8", False):
         return False
-    if down_bias is not None or not isinstance(
-        down_weight, blockscaled.MXFP8LinearWeight
+    if (
+        down_bias is not None
+        or activation_scale is not None
+        or not isinstance(down_weight, blockscaled.MXFP8LinearWeight)
     ):
         return False
     if sm103_projection.is_sm103(intermediate.device):
@@ -1296,7 +1316,7 @@ def supports_fused_act_mxfp8_down(
         intermediate.device
     ):
         return False
-    if activation not in ("silu_and_mul", "gelu_and_mul", "swigluoai", "relu2"):
+    if activation != "relu2":
         return False
     if (
         intermediate.ndim != 2
@@ -1335,8 +1355,8 @@ class PreparedFusedActDown:
     """Single-launch SM120 fused activation + NVFP4/MXFP8 quantization feeding DenseGemm.
 
     Eliminates the intermediate ``[M, I]`` BF16 write and read between FC1 and FC2
-    for gated (``silu_and_mul``, ``gelu_and_mul``, ``swigluoai``) and ungated
-    (``relu2``) dense or shared-expert MLPs on SM120/SM121 with PDL overlap.
+    for gated (``silu_and_mul``, ``swigluoai``) and ungated (``relu2``) dense or
+    shared-expert MLPs on SM120/SM121 with PDL overlap.
     """
 
     is_fused_act_down = True
@@ -1381,6 +1401,61 @@ class PreparedFusedActDown:
         self.output_layout = None
         self.workspace_nbytes = None
 
+        if self.recipe == "nvfp4":
+            if nvfp4 is None:
+                raise ImportError(
+                    "b12x.quantization.nvfp4 is required for NVFP4 PreparedFusedActDown"
+                )
+            if self.activation not in ("silu_and_mul", "swigluoai", "relu2"):
+                raise ValueError(
+                    f"unsupported NVFP4 fused activation: {self.activation!r}"
+                )
+            from b12x._lib.intrinsics.reference import (
+                as_grouped_scale_view as _as_grouped_scale_view,
+            )
+        else:
+            if self.activation != "relu2":
+                raise ValueError(
+                    f"unsupported MXFP8 fused activation: {self.activation!r}"
+                )
+            if activation_scale is not None:
+                raise ValueError(
+                    "PreparedFusedActDown(mxfp8) does not support activation_scale"
+                )
+            _as_grouped_scale_view = None
+
+        def _validate_tensor_workspace(tensor: torch.Tensor, req_bytes: int = 0) -> None:
+            if (
+                tensor.dtype != torch.uint8
+                or tensor.ndim != 1
+                or not tensor.is_contiguous()
+                or tensor.device != device
+                or (tensor.nbytes > 0 and tensor.data_ptr() % 4 != 0)
+                or tensor.nbytes % 4 != 0
+            ):
+                raise ValueError(
+                    "fused activation down tensor workspace must be a 4-byte-aligned "
+                    "contiguous 1D uint8 tensor on the target device"
+                )
+            aligned = _align_streamk_nbytes(req_bytes)
+            if tensor.nbytes < aligned:
+                raise ValueError(
+                    f"fused activation down workspace ({tensor.nbytes} B) is smaller "
+                    f"than required candidate workspace ({aligned} B)"
+                )
+
+        if workspace is not None and not isinstance(
+            workspace, (ScratchArena, torch.Tensor)
+        ):
+            raise TypeError(
+                f"unsupported fused activation down workspace type: {type(workspace).__name__}"
+            )
+        if isinstance(workspace, torch.Tensor):
+            _validate_tensor_workspace(workspace)
+            query_workspace_nbytes: int | None = int(workspace.nbytes)
+        else:
+            query_workspace_nbytes = None
+
         def _fused_act_bases_from_workspace(ref_workspace):
             if isinstance(ref_workspace, ScratchArena):
                 return ref_workspace.views(*self.encoded_layout)
@@ -1389,9 +1464,20 @@ class PreparedFusedActDown:
                 for shape, dtype in self.encoded_layout
             )
 
-        if self.recipe == "nvfp4":
-            from b12x._lib.intrinsics.reference import as_grouped_scale_view
+        def _make_lhs_views(active_q, active_sf):
+            if self.recipe == "nvfp4":
+                return (
+                    active_q.view(self.rows, self.width // 2, 1),
+                    _as_grouped_scale_view(
+                        active_sf.reshape(1, -1), self.rows, self.width
+                    ),
+                )
+            return (
+                active_q.view(self.rows, self.width, 1),
+                _scale_mma_view_from_physical(active_sf),
+            )
 
+        if self.recipe == "nvfp4":
             eff_act_scale = (
                 weight.activation_global_scale
                 if activation_scale is None
@@ -1444,10 +1530,7 @@ class PreparedFusedActDown:
                     use_pdl=bool(use_pdl),
                 )
             )
-            raw_a = (
-                q_decl.view(self.rows, self.width // 2, 1),
-                as_grouped_scale_view(sf_decl.reshape(1, -1), self.rows, self.width),
-            )
+            raw_a = _make_lhs_views(q_decl, sf_decl)
             raw_b = (w_values.view(self.out_features, self.width // 2, 1), w_scales)
             raw_out = output.view(self.rows, self.out_features, 1)
             query = blockscaled.query_from_call(
@@ -1459,7 +1542,11 @@ class PreparedFusedActDown:
                 sf_dtype="float8_e4m3fn",
                 sf_vec_size=16,
             )
-            query = replace(query, workspace_form="provided", workspace_nbytes=None)
+            query = replace(
+                query,
+                workspace_form="provided",
+                workspace_nbytes=query_workspace_nbytes,
+            )
             self.plan = blockscaled.plan(query)
         else:
             self.activation_scale = None
@@ -1494,10 +1581,7 @@ class PreparedFusedActDown:
                     use_pdl=bool(use_pdl),
                 )
             )
-            raw_a = (
-                q_decl.view(self.rows, self.width, 1),
-                _scale_mma_view_from_physical(sf_decl),
-            )
+            raw_a = _make_lhs_views(q_decl, sf_decl)
             raw_b = (w_values.view(self.out_features, self.width, 1), packed.scale_mma)
             raw_out = output.view(self.rows, self.out_features, 1)
             query = blockscaled.query_from_call(
@@ -1508,18 +1592,23 @@ class PreparedFusedActDown:
                 sf_dtype="float8_e8m0fnu",
                 sf_vec_size=32,
             )
-            query = replace(query, workspace_form="provided", workspace_nbytes=None)
+            query = replace(
+                query,
+                workspace_form="provided",
+                workspace_nbytes=query_workspace_nbytes,
+            )
             self.plan = blockscaled.plan(query)
 
         self.quantizer_plan = self.act_plan
-        act_kwargs = {}
+        self._oai_kwargs: dict[str, float] = {}
         if self.activation == "swigluoai":
             if self.swiglu_limit is not None:
-                act_kwargs["swiglu_limit"] = self.swiglu_limit
+                self._oai_kwargs["swiglu_limit"] = self.swiglu_limit
             if self.swiglu_alpha is not None:
-                act_kwargs["swiglu_alpha"] = self.swiglu_alpha
+                self._oai_kwargs["swiglu_alpha"] = self.swiglu_alpha
             if self.swiglu_beta is not None:
-                act_kwargs["swiglu_beta"] = self.swiglu_beta
+                self._oai_kwargs["swiglu_beta"] = self.swiglu_beta
+        act_kwargs: dict[str, object] = dict(self._oai_kwargs)
         if self.recipe == "nvfp4":
             act_kwargs["global_scale"] = self.activation_scale
 
@@ -1534,24 +1623,14 @@ class PreparedFusedActDown:
         def _candidate_workspace(ref_workspace, req_bytes: int = 0):
             if isinstance(ref_workspace, ScratchArena):
                 return ref_workspace.tensor
-            if ref_workspace is not None:
+            if isinstance(ref_workspace, torch.Tensor):
+                _validate_tensor_workspace(ref_workspace, req_bytes)
                 return ref_workspace
-            aligned = _align_streamk_nbytes(req_bytes)
-            return torch.empty(aligned, dtype=torch.uint8, device=device)
-
-        def _make_lhs_views(active_q, active_sf):
-            if self.recipe == "nvfp4":
-                from b12x._lib.intrinsics.reference import as_grouped_scale_view
-
-                return (
-                    active_q.view(self.rows, self.width // 2, 1),
-                    as_grouped_scale_view(
-                        active_sf.reshape(1, -1), self.rows, self.width
-                    ),
-                )
-            return (
-                active_q.view(self.rows, self.width, 1),
-                _scale_mma_view_from_physical(active_sf),
+            if ref_workspace is None:
+                aligned = _align_streamk_nbytes(req_bytes)
+                return torch.empty(aligned, dtype=torch.uint8, device=device)
+            raise TypeError(
+                f"unsupported fused activation down workspace type: {type(ref_workspace).__name__}"
             )
 
         def _prepare_act(state):
@@ -1560,10 +1639,20 @@ class PreparedFusedActDown:
                 raise RuntimeError(
                     "fused activation declaration examples were already released"
                 )
-            active_q, active_sf = _fused_act_bases_from_workspace(ref_workspace)
+            if isinstance(ref_workspace, ScratchArena):
+                active_q, active_sf = _fused_act_bases_from_workspace(ref_workspace)
+                return PreparedCall(
+                    run=lambda: state.run(ref_source, active_q, active_sf, **act_kwargs),
+                    owners=prime_owners(ref_workspace, ref_source, active_q, active_sf),
+                )
+            active_q, active_sf = tuple(
+                torch.empty(shape, dtype=dtype, device=device)
+                for shape, dtype in self.encoded_layout
+            )
             return PreparedCall(
                 run=lambda: state.run(ref_source, active_q, active_sf, **act_kwargs),
-                owners=prime_owners(ref_workspace, ref_source, active_q, active_sf),
+                owners=(),
+                priming_owners=(active_q, active_sf),
             )
 
         def _prepare_gemm(state):
@@ -1577,12 +1666,14 @@ class PreparedFusedActDown:
             if isinstance(ref_workspace, ScratchArena) and req_ws == 0:
                 active_q, active_sf = _fused_act_bases_from_workspace(ref_workspace)
                 priming = ()
+                owners = prime_owners(ref_workspace, storage, active_q, active_sf)
             else:
                 active_q, active_sf = tuple(
                     torch.empty(shape, dtype=dtype, device=device)
                     for shape, dtype in self.encoded_layout
                 )
                 priming = (active_q, active_sf)
+                owners = prime_owners(ref_workspace, storage)
             active_lhs = _make_lhs_views(active_q, active_sf)
             active_out = ref_output.view(self.rows, self.out_features, 1)
             return PreparedCall(
@@ -1595,7 +1686,7 @@ class PreparedFusedActDown:
                     torch.bfloat16,
                     None,
                 ),
-                owners=prime_owners(ref_workspace, storage, active_q, active_sf),
+                owners=owners,
                 priming_owners=priming,
             )
 
@@ -1608,28 +1699,29 @@ class PreparedFusedActDown:
 
             def make_inputs():
                 if self.recipe == "nvfp4":
-                    from b12x._lib.intrinsics.reference import as_grouped_scale_view
-
-                    tq = torch.zeros(q_shape, dtype=torch.uint8, device=device)
-                    tsf = torch.full(sf_shape, 0x38, dtype=torch.uint8, device=device)
-                    lhs = (
-                        tq.view(self.rows, self.width // 2, 1),
-                        as_grouped_scale_view(tsf.reshape(1, -1), self.rows, self.width),
-                    )
+                    tq = torch.empty(q_shape, dtype=torch.uint8, device=device)
+                    tsf = torch.empty(sf_shape, dtype=torch.uint8, device=device)
+                    # 0x22 packs two +1.0 E2M1 nibbles; 0x38 is E4M3 1.0.
+                    seed_q = torch.full(q_shape, 0x22, dtype=torch.uint8, device=device)
+                    seed_sf = torch.full(sf_shape, 0x38, dtype=torch.uint8, device=device)
                 else:
-                    tq = torch.ones(val_shape, dtype=torch.float8_e4m3fn, device=device)
-                    tsf = torch.full(mma_shape, 127, dtype=torch.uint8, device=device)
-                    lhs = (
-                        tq.view(self.rows, self.width, 1),
-                        _scale_mma_view_from_physical(tsf),
-                    )
-                return tq, tsf, lhs, torch.empty_like(ref_output)
+                    tq = torch.empty(val_shape, dtype=torch.float8_e4m3fn, device=device)
+                    tsf = torch.empty(mma_shape, dtype=torch.uint8, device=device)
+                    seed_q = torch.ones(val_shape, dtype=torch.float8_e4m3fn, device=device)
+                    seed_sf = torch.full(mma_shape, 127, dtype=torch.uint8, device=device)
+                lhs = _make_lhs_views(tq, tsf)
+                return tq, tsf, (seed_q, seed_sf), lhs, torch.empty_like(ref_output)
 
-            tq, tsf, lhs, trial_out = benchmark_resource(
+            tq, tsf, seeds, lhs, trial_out = benchmark_resource(
                 session, (f"fused_act_{self.recipe}_down", name), make_inputs
             )
             req_ws = int(getattr(state, "required_workspace", 0))
             storage = _candidate_workspace(ref_workspace, req_ws)
+
+            def produce():
+                tq.copy_(seeds[0])
+                tsf.copy_(seeds[1])
+
             return PreparedCall(
                 run=lambda: state.run(
                     *lhs,
@@ -1640,8 +1732,9 @@ class PreparedFusedActDown:
                     torch.bfloat16,
                     None,
                 ),
+                produce=produce,
                 output=trial_out,
-                owners=(tq, tsf, trial_out, *prime_owners(ref_workspace, storage)),
+                owners=(tq, tsf, seeds, trial_out, *prime_owners(ref_workspace, storage)),
             )
 
         declare(
@@ -1738,15 +1831,6 @@ class PreparedFusedActDown:
             workspace = self.workspace
             q_a, sf_a = self.encoded_bases
 
-        oai_kwargs = (
-            {
-                "swiglu_limit": self.swiglu_limit,
-                "swiglu_alpha": self.swiglu_alpha,
-                "swiglu_beta": self.swiglu_beta,
-            }
-            if self.activation == "swigluoai"
-            else {}
-        )
         if self.recipe == "nvfp4":
             nvfp4.run_fused_act(
                 plan=self.act_plan,
@@ -1754,7 +1838,7 @@ class PreparedFusedActDown:
                 fp4_out=q_a,
                 scale_out=sf_a,
                 global_scale=self.activation_scale,
-                **oai_kwargs,
+                **self._oai_kwargs,
             )
             gemm.nvfp4_mm_bases(
                 q_a,
@@ -1772,7 +1856,7 @@ class PreparedFusedActDown:
                 x=source,
                 q_out=q_a,
                 scale_out=sf_a,
-                **oai_kwargs,
+                **self._oai_kwargs,
             )
             gemm.mxfp8_mm_bases(
                 q_a,

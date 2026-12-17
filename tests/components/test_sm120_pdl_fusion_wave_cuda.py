@@ -277,7 +277,9 @@ def test_prepared_mlp_nvfp4_and_ungated_relu2_parity_and_capture_cuda() -> None:
 
     from hyperflare_recipes.components.linear import QuantizedProjection
 
-    m, hidden, inter = 128, 512, 1024
+    # Non-128-multiple M >= NVFP4_FUSED_GATED_MIN_AUTO_ROWS exercises M-tail scale padding
+    # in auto mode for silu_and_mul, swigluoai, and relu2 NVFP4/MXFP8.
+    m, hidden, inter = 257, 512, 1024
     x = torch.randn((m, hidden), dtype=torch.bfloat16, device=device) * 0.25
     w_gu_bf16 = torch.randn((2 * inter, hidden), dtype=torch.bfloat16, device=device) * 0.05
     w_up_bf16 = torch.randn((inter, hidden), dtype=torch.bfloat16, device=device) * 0.05
@@ -288,6 +290,12 @@ def test_prepared_mlp_nvfp4_and_ungated_relu2_parity_and_capture_cuda() -> None:
     g, u = gu_ref[:, :inter].float(), gu_ref[:, inter:].float()
     swiglu_ref = (torch.nn.functional.silu(g).to(torch.bfloat16).float() * u).to(torch.bfloat16)
     swiglu_gs = (448.0 * 6.0) / max(float(swiglu_ref.float().abs().max().item()), 1e-4)
+    oai_g = g.clamp(max=7.0)
+    oai_u = u.clamp(min=-7.0, max=7.0)
+    swigluoai_ref = ((oai_g * torch.sigmoid(1.702 * oai_g)).to(torch.bfloat16).float() * (oai_u + 1.0)).to(
+        torch.bfloat16
+    )
+    swigluoai_gs = (448.0 * 6.0) / max(float(swigluoai_ref.float().abs().max().item()), 1e-4)
     up_ref = (x.float() @ w_up_bf16.float().T).to(torch.bfloat16)
     r2_ref = torch.relu(up_ref.float()).square().to(torch.bfloat16)
     r2_gs = (448.0 * 6.0) / max(float(r2_ref.float().abs().max().item()), 1e-4)
@@ -295,6 +303,7 @@ def test_prepared_mlp_nvfp4_and_ungated_relu2_parity_and_capture_cuda() -> None:
     w_gu_nvfp4 = _quantize_nvfp4_linear_weight(w_gu_bf16, act_global_scale=x_gs)
     w_up_nvfp4 = _quantize_nvfp4_linear_weight(w_up_bf16, act_global_scale=x_gs)
     w_down_nvfp4_swi = _quantize_nvfp4_linear_weight(w_down_bf16, act_global_scale=swiglu_gs)
+    w_down_nvfp4_oai = _quantize_nvfp4_linear_weight(w_down_bf16, act_global_scale=swigluoai_gs)
     w_down_nvfp4_r2 = _quantize_nvfp4_linear_weight(w_down_bf16, act_global_scale=r2_gs)
     w_up_mxfp8 = _quantize_mxfp8_linear_weight(w_up_bf16)
     w_down_mxfp8 = _quantize_mxfp8_linear_weight(w_down_bf16)
@@ -343,6 +352,55 @@ def test_prepared_mlp_nvfp4_and_ungated_relu2_parity_and_capture_cuda() -> None:
             (
                 unfused_swi_plan.request(
                     name="unfused_swi",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.launch(gu_decl, gu_decl, inter_decl)
+                    ),
+                ),
+            ),
+        )
+
+        # 1b) PreparedMLP NVFP4 swigluoai (functional) + unfused baseline
+        mlp_oai = PreparedMLP(
+            x,
+            MLPWeights(w_gu_nvfp4, w_down_nvfp4_oai),
+            torch.empty((m, 2 * inter), dtype=torch.bfloat16, device=device),
+            torch.empty((m, inter), dtype=torch.bfloat16, device=device),
+            torch.empty((m, hidden), dtype=torch.bfloat16, device=device),
+            session=session,
+            name="mlp_oai",
+            workspace=arena,
+            swiglu_limit=7.0,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            activation_mode="auto",
+        ).functional(session=session)
+        assert isinstance(mlp_oai.fused_act_down, PreparedFusedActDown)
+        assert mlp_oai.fused_act_down.activation == "swigluoai"
+
+        unfused_oai_down = QuantizedProjection(
+            torch.empty((m, inter), dtype=torch.bfloat16, device=device),
+            w_down_nvfp4_oai,
+            torch.empty((m, hidden), dtype=torch.bfloat16, device=device),
+            session=session,
+            name="unfused_oai_down",
+            workspace=arena,
+            activation_mode="quantized",
+        ).functional(session=session)
+        unfused_oai_plan = hyperconnection.plan(
+            hyperconnection.Caps(device=device, max_tokens=m, hidden_size=inter),
+            invocation={
+                "operation": "swiglu",
+                "limit": 7.0,
+                "round_silu": True,
+                "swiglu_alpha": 1.702,
+                "swiglu_beta": 1.0,
+            },
+        )
+        declare(
+            session,
+            (
+                unfused_oai_plan.request(
+                    name="unfused_oai",
                     prepare_call=lambda st: PreparedCall(
                         run=lambda: st.launch(gu_decl, gu_decl, inter_decl)
                     ),
@@ -405,6 +463,7 @@ def test_prepared_mlp_nvfp4_and_ungated_relu2_parity_and_capture_cuda() -> None:
         def _run_all(inp):
             # Fused paths
             y_mlp = mlp_nvfp4(inp)
+            y_oai = mlp_oai(inp)
             y_r2_n = ungated_nvfp4(inp)
             y_r2_m = ungated_mxfp8(inp)
             # Unfused baselines using the exact same up projections and quantized down weights
@@ -413,31 +472,48 @@ def test_prepared_mlp_nvfp4_and_ungated_relu2_parity_and_capture_cuda() -> None:
             hyperconnection.run_swiglu(gu, limit=float("inf"), round_silu=True, out=swi_buf, plan=unfused_swi_plan)
             b_mlp = unfused_swi_down(swi_buf)
 
+            gu_oai = mlp_oai.up_projection(inp)
+            oai_buf = torch.empty((m, inter), dtype=torch.bfloat16, device=inp.device)
+            hyperconnection.run_swiglu(gu_oai, limit=7.0, round_silu=True, out=oai_buf, plan=unfused_oai_plan)
+            b_oai = unfused_oai_down(oai_buf)
+
             up_n = ungated_nvfp4.up_projection(inp)
             b_r2_n = unfused_r2_nvfp4_down(torch.relu(up_n).square())
 
             up_m = ungated_mxfp8.up_projection(inp)
             b_r2_m = unfused_r2_mxfp8_down(torch.relu(up_m).square())
-            return y_mlp, b_mlp, y_r2_n, b_r2_n, y_r2_m, b_r2_m
+            return y_mlp, b_mlp, y_oai, b_oai, y_r2_n, b_r2_n, y_r2_m, b_r2_m
 
         compiled = torch.compile(_run_all, fullgraph=True)
         with kernel_resolution_guard():
-            out_mlp, base_mlp, out_r2_nvfp4, base_r2_nvfp4, out_r2_mxfp8, base_r2_mxfp8 = (
-                _capture_and_replay(session, compiled, x)
-            )
+            (
+                out_mlp,
+                base_mlp,
+                out_oai,
+                base_oai,
+                out_r2_nvfp4,
+                base_r2_nvfp4,
+                out_r2_mxfp8,
+                base_r2_mxfp8,
+            ) = _capture_and_replay(session, compiled, x)
 
     # Parity vs unfused quantized baselines (identical quantized weights & activations).
+    # swigluoai adds beta=1.0 to up, scaling activation and output magnitude ~3x relative to silu_and_mul.
     torch.testing.assert_close(out_mlp.float(), base_mlp.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out_oai.float(), base_oai.float(), atol=5e-2, rtol=3e-2)
     torch.testing.assert_close(out_r2_nvfp4.float(), base_r2_nvfp4.float(), atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(out_r2_mxfp8.float(), base_r2_mxfp8.float(), atol=2e-2, rtol=2e-2)
     assert torch.nn.functional.cosine_similarity(out_mlp.float().flatten(), base_mlp.float().flatten(), dim=0) > 0.9995
+    assert torch.nn.functional.cosine_similarity(out_oai.float().flatten(), base_oai.float().flatten(), dim=0) > 0.9995
     assert torch.nn.functional.cosine_similarity(out_r2_nvfp4.float().flatten(), base_r2_nvfp4.float().flatten(), dim=0) > 0.9995
     assert torch.nn.functional.cosine_similarity(out_r2_mxfp8.float().flatten(), base_r2_mxfp8.float().flatten(), dim=0) > 0.9999
 
     # Sanity checks against unquantized BF16/FP32 math (2-layer NVFP4 quantization floor ~0.97).
     mlp_ref = swiglu_ref.float() @ w_down_bf16.float().T
+    oai_ref = swigluoai_ref.float() @ w_down_bf16.float().T
     ungated_ref = r2_ref.float() @ w_down_bf16.float().T
     assert torch.nn.functional.cosine_similarity(out_mlp.float().flatten(), mlp_ref.flatten(), dim=0) > 0.96
+    assert torch.nn.functional.cosine_similarity(out_oai.float().flatten(), oai_ref.flatten(), dim=0) > 0.96
     assert torch.nn.functional.cosine_similarity(out_r2_nvfp4.float().flatten(), ungated_ref.flatten(), dim=0) > 0.96
     assert torch.nn.functional.cosine_similarity(out_r2_mxfp8.float().flatten(), ungated_ref.flatten(), dim=0) > 0.995
 
@@ -447,12 +523,18 @@ def test_concurrent_shared_expert_fused_act_down_parity_cuda() -> None:
     device = torch.device("cuda", 0)
     torch.manual_seed(33)
 
-    m, hidden, inter = 16, 512, 1024
+    from b12x.norm import hyperconnection
+
+    from hyperflare_recipes.components.linear import QuantizedProjection
+
+    m, hidden, inter = 17, 512, 1024
     x = torch.randn((m, hidden), dtype=torch.bfloat16, device=device) * 0.25
     routed = torch.zeros((m, hidden), dtype=torch.bfloat16, device=device)
+    w_gu_bf16 = torch.randn((2 * inter, hidden), dtype=torch.bfloat16, device=device) * 0.05
     w_up_bf16 = torch.randn((inter, hidden), dtype=torch.bfloat16, device=device) * 0.05
     w_down_bf16 = torch.randn((hidden, inter), dtype=torch.bfloat16, device=device) * 0.05
 
+    w_gu_nvfp4 = _quantize_nvfp4_linear_weight(w_gu_bf16, act_global_scale=4.0)
     w_up_nvfp4 = _quantize_nvfp4_linear_weight(w_up_bf16, act_global_scale=4.0)
     w_down_nvfp4 = _quantize_nvfp4_linear_weight(w_down_bf16, act_global_scale=4.0)
     w_up_mxfp8 = _quantize_mxfp8_linear_weight(w_up_bf16)
@@ -468,7 +550,7 @@ def test_concurrent_shared_expert_fused_act_down_parity_cuda() -> None:
         compile_workers=4,
     ) as session:
         session.register_scratch(arena)
-        # Standalone reference MLPs and concurrent overlapped shared experts.
+        # Standalone reference MLPs and concurrent overlapped shared experts (relu2 + swigluoai).
         mlp_nvfp4_ref = PreparedUngatedMLP(
             x,
             w_up_nvfp4,
@@ -535,6 +617,107 @@ def test_concurrent_shared_expert_fused_act_down_parity_cuda() -> None:
             workspace=arena,
         ).functional(session=session)
 
+        # GLM53-style finite swiglu_limit=10.0 with default (swiglu_alpha=1.0, swiglu_beta=0.0)
+        # and OAI-style (swiglu_alpha=1.702, swiglu_beta=1.0) overlapped shared experts.
+        mlp_glm_ref = PreparedMLP(
+            x,
+            MLPWeights(w_gu_nvfp4, w_down_nvfp4),
+            torch.empty((m, 2 * inter), dtype=torch.bfloat16, device=device),
+            torch.empty((m, inter), dtype=torch.bfloat16, device=device),
+            torch.empty((m, hidden), dtype=torch.bfloat16, device=device),
+            session=session,
+            name="ref_glm",
+            workspace=arena,
+            swiglu_limit=10.0,
+            activation_mode="quantized",
+        ).functional(session=session)
+        mlp_glm_ov = PreparedMLP(
+            x,
+            MLPWeights(w_gu_nvfp4, w_down_nvfp4),
+            torch.empty((m, 2 * inter), dtype=torch.bfloat16, device=device),
+            torch.empty((m, inter), dtype=torch.bfloat16, device=device),
+            torch.empty((m, hidden), dtype=torch.bfloat16, device=device),
+            session=session,
+            name="ov_glm",
+            workspace=arena,
+            swiglu_limit=10.0,
+            activation_mode="quantized",
+        )
+        cse_glm = ConcurrentSharedExpert(
+            mlp_glm_ov,
+            parallel_plans=(mlp_glm_ref.up_projection.plan,),
+            session=session,
+            workspace=arena,
+        ).functional(session=session)
+
+        mlp_oai_ref = PreparedMLP(
+            x,
+            MLPWeights(w_gu_nvfp4, w_down_nvfp4),
+            torch.empty((m, 2 * inter), dtype=torch.bfloat16, device=device),
+            torch.empty((m, inter), dtype=torch.bfloat16, device=device),
+            torch.empty((m, hidden), dtype=torch.bfloat16, device=device),
+            session=session,
+            name="ref_oai",
+            workspace=arena,
+            swiglu_limit=7.0,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            activation_mode="quantized",
+        ).functional(session=session)
+        mlp_oai_ov = PreparedMLP(
+            x,
+            MLPWeights(w_gu_nvfp4, w_down_nvfp4),
+            torch.empty((m, 2 * inter), dtype=torch.bfloat16, device=device),
+            torch.empty((m, inter), dtype=torch.bfloat16, device=device),
+            torch.empty((m, hidden), dtype=torch.bfloat16, device=device),
+            session=session,
+            name="ov_oai",
+            workspace=arena,
+            swiglu_limit=7.0,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            activation_mode="quantized",
+        )
+        cse_oai = ConcurrentSharedExpert(
+            mlp_oai_ov,
+            parallel_plans=(mlp_oai_ref.up_projection.plan,),
+            session=session,
+            workspace=arena,
+        ).functional(session=session)
+
+        unfused_glm_down = QuantizedProjection(
+            torch.empty((m, inter), dtype=torch.bfloat16, device=device),
+            w_down_nvfp4,
+            torch.empty((m, hidden), dtype=torch.bfloat16, device=device),
+            session=session,
+            name="unfused_glm_down",
+            workspace=arena,
+            activation_mode="quantized",
+        ).functional(session=session)
+        unfused_glm_plan = hyperconnection.plan(
+            hyperconnection.Caps(device=device, max_tokens=m, hidden_size=inter),
+            invocation={
+                "operation": "swiglu",
+                "limit": 10.0,
+                "round_silu": True,
+                "swiglu_alpha": 1.0,
+                "swiglu_beta": 0.0,
+            },
+        )
+        gu_decl = torch.empty((m, 2 * inter), dtype=torch.bfloat16, device=device)
+        inter_decl = torch.empty((m, inter), dtype=torch.bfloat16, device=device)
+        declare(
+            session,
+            (
+                unfused_glm_plan.request(
+                    name="unfused_glm_act",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.launch(gu_decl, gu_decl, inter_decl)
+                    ),
+                ),
+            ),
+        )
+
         session.tune(show_progress=False)
 
         def _run_ov(inp, r):
@@ -544,16 +727,35 @@ def test_concurrent_shared_expert_fused_act_down_parity_cuda() -> None:
             ref_m = mlp_mxfp8_ref(inp)
             p_m = cse_mxfp8.start(inp)
             got_m = cse_mxfp8.finish(p_m, r)
-            return ref_n, got_n, ref_m, got_m
+            ref_g = mlp_glm_ref(inp)
+            p_g = cse_glm.start(inp)
+            got_g = cse_glm.finish(p_g, r)
+            ref_o = mlp_oai_ref(inp)
+            p_o = cse_oai.start(inp)
+            got_o = cse_oai.finish(p_o, r)
+            gu_g = mlp_glm_ref.up_projection(inp)
+            swi_g = torch.empty((m, inter), dtype=torch.bfloat16, device=inp.device)
+            hyperconnection.run_swiglu(gu_g, limit=10.0, round_silu=True, out=swi_g, plan=unfused_glm_plan)
+            base_g = unfused_glm_down(swi_g)
+            return ref_n, got_n, ref_m, got_m, ref_g, got_g, ref_o, got_o, base_g
 
         compiled = torch.compile(_run_ov, fullgraph=True)
         with kernel_resolution_guard():
-            ref_n, got_n, ref_m, got_m = _capture_and_replay(
+            # Poison reusable arena scratch before capture/replay to verify M-tail hygiene.
+            if arena.tensor.numel() > 0:
+                arena.tensor.fill_(0xFF)
+            ref_n, got_n, ref_m, got_m, ref_g, got_g, ref_o, got_o, base_g = _capture_and_replay(
                 session, compiled, x, routed
             )
 
     assert torch.equal(got_n, ref_n)
     assert torch.equal(got_m, ref_m)
+    assert torch.equal(got_g, ref_g)
+    assert torch.equal(got_o, ref_o)
+    # Confirm GLM53 (1.0, 0.0) and OAI (1.702, 1.0) produce distinct outputs and match unfused.
+    assert not torch.equal(got_g, got_o)
+    torch.testing.assert_close(got_g.float(), base_g.float(), atol=2e-2, rtol=2e-2)
+    assert torch.nn.functional.cosine_similarity(got_g.float().flatten(), base_g.float().flatten(), dim=0) > 0.9995
 
 
 def test_prepared_moe_combine_norm_and_mhc_combine_norm_mxfp8_cuda() -> None:
@@ -702,3 +904,110 @@ def test_prepared_moe_combine_norm_and_mhc_combine_norm_mxfp8_cuda() -> None:
         got_mm.float().flatten(), ref_mm.flatten(), dim=0
     )
     assert cos_mm > 0.998, f"mHC->MXFP8 GEMM cosine similarity too low: {cos_mm:.4f}"
+
+
+def test_prepared_fused_act_down_autotune_default_cuda() -> None:
+    """Exercise PreparedFusedActDown._benchmark_gemm candidate races under autotune_effort='default'."""
+    _requires_sm12x()
+    device = torch.device("cuda", 0)
+    torch.manual_seed(55)
+
+    from b12x.norm import hyperconnection
+
+    from hyperflare_recipes.components.linear import QuantizedProjection
+
+    m_nvfp4, m_mxfp8, hidden, inter = 257, 129, 512, 1024
+    gu = torch.randn((m_nvfp4, 2 * inter), dtype=torch.bfloat16, device=device) * 0.25
+    proj = torch.randn((m_mxfp8, inter), dtype=torch.bfloat16, device=device) * 0.25
+    w_down_bf16 = torch.randn((hidden, inter), dtype=torch.bfloat16, device=device) * 0.05
+
+    g, u = gu[:, :inter].float(), gu[:, inter:].float()
+    swi_ref = (torch.nn.functional.silu(g).to(torch.bfloat16).float() * u).to(torch.bfloat16)
+    swi_gs = (448.0 * 6.0) / max(float(swi_ref.float().abs().max().item()), 1e-4)
+    w_down_nvfp4 = _quantize_nvfp4_linear_weight(w_down_bf16, act_global_scale=swi_gs)
+    w_down_mxfp8 = _quantize_mxfp8_linear_weight(w_down_bf16)
+
+    arena = ScratchArena(device, overlap=False)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="pdl-wave-autotune-default",
+        workload_schema="test",
+        numerical_policy="nvfp4-mxfp8",
+        autotune_effort="default",
+        compile_workers=4,
+    ) as session:
+        session.register_scratch(arena)
+        fused_nvfp4 = PreparedFusedActDown(
+            gu,
+            w_down_nvfp4,
+            torch.empty((m_nvfp4, hidden), dtype=torch.bfloat16, device=device),
+            activation="silu_and_mul",
+            session=session,
+            name="autotune_fused_nvfp4",
+            workspace=arena,
+        ).functional(session=session)
+        fused_mxfp8 = PreparedFusedActDown(
+            proj,
+            w_down_mxfp8,
+            torch.empty((m_mxfp8, hidden), dtype=torch.bfloat16, device=device),
+            activation="relu2",
+            session=session,
+            name="autotune_fused_mxfp8",
+            workspace=arena,
+        ).functional(session=session)
+
+        unfused_nvfp4 = QuantizedProjection(
+            torch.empty((m_nvfp4, inter), dtype=torch.bfloat16, device=device),
+            w_down_nvfp4,
+            torch.empty((m_nvfp4, hidden), dtype=torch.bfloat16, device=device),
+            session=session,
+            name="autotune_unfused_nvfp4",
+            workspace=arena,
+            activation_mode="quantized",
+        ).functional(session=session)
+        unfused_mxfp8 = QuantizedProjection(
+            torch.empty((m_mxfp8, inter), dtype=torch.bfloat16, device=device),
+            w_down_mxfp8,
+            torch.empty((m_mxfp8, hidden), dtype=torch.bfloat16, device=device),
+            session=session,
+            name="autotune_unfused_mxfp8",
+            workspace=arena,
+            activation_mode="quantized",
+        ).functional(session=session)
+        swi_plan = hyperconnection.plan(
+            hyperconnection.Caps(device=device, max_tokens=m_nvfp4, hidden_size=inter),
+            invocation={"operation": "swiglu", "limit": float("inf"), "round_silu": True},
+        )
+        inter_decl = torch.empty((m_nvfp4, inter), dtype=torch.bfloat16, device=device)
+        declare(
+            session,
+            (
+                swi_plan.request(
+                    name="autotune_unfused_swi",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.launch(gu, gu, inter_decl)
+                    ),
+                ),
+            ),
+        )
+        session.tune(show_progress=False)
+
+        def _step(gu_in, proj_in):
+            y_n = fused_nvfp4(gu_in)
+            y_m = fused_mxfp8(proj_in)
+            swi_buf = torch.empty((m_nvfp4, inter), dtype=torch.bfloat16, device=gu_in.device)
+            hyperconnection.run_swiglu(gu_in, limit=float("inf"), round_silu=True, out=swi_buf, plan=swi_plan)
+            b_n = unfused_nvfp4(swi_buf)
+            b_m = unfused_mxfp8(torch.relu(proj_in).square())
+            return y_n, b_n, y_m, b_m
+
+        compiled = torch.compile(_step, fullgraph=True)
+        with kernel_resolution_guard():
+            if arena.tensor.numel() > 0:
+                arena.tensor.fill_(0xFF)
+            got_n, base_n, got_m, base_m = _capture_and_replay(session, compiled, gu, proj)
+
+    torch.testing.assert_close(got_n.float(), base_n.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(got_m.float(), base_m.float(), atol=2e-2, rtol=2e-2)
+    assert torch.nn.functional.cosine_similarity(got_n.float().flatten(), base_n.float().flatten(), dim=0) > 0.9995
+    assert torch.nn.functional.cosine_similarity(got_m.float().flatten(), base_m.float().flatten(), dim=0) > 0.9999

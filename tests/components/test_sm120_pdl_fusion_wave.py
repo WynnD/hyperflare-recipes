@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from b12x._lib.intrinsics.reference import as_grouped_scale_view
 from b12x.gemm import blockscaled
@@ -16,8 +17,10 @@ from b12x.quantization import mxfp8, nvfp4
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession
 
+from hyperflare_recipes.components import expert_overlap
 from hyperflare_recipes.components.dense_epilogues import (
     NVFP4_FUSED_ACT_MIN_AUTO_ROWS,
+    NVFP4_FUSED_GATED_MIN_AUTO_ROWS,
     SWIGLU_QUANT_MIN_AUTO_ROWS,
     PreparedFusedActDown,
     supports_fused_act_mxfp8_down,
@@ -45,6 +48,7 @@ class _DummySession(RecordedPreparationSession):
         self.native_dense_activations = native_dense_activations
         self.requests = []
         self.finalizers = []
+        self._benchmark_resources = {}
 
     def declare(self, requests, *, coordinator=None):
         del coordinator
@@ -55,6 +59,11 @@ class _DummySession(RecordedPreparationSession):
 
     def register_finalizer(self, callback, **_kwargs):
         self.finalizers.append(callback)
+
+    def benchmark_resource(self, key, factory):
+        if key not in self._benchmark_resources:
+            self._benchmark_resources[key] = factory()
+        return self._benchmark_resources[key]
 
 
 def _fake_sm120_device(_device=None):
@@ -148,14 +157,29 @@ def test_support_predicates_geometry_and_mode_gating() -> None:
     w_nvfp4_no_scale = _cpu_nvfp4_weight(512, 1024, with_act_scale=False)
     inter_small = torch.empty((NVFP4_FUSED_ACT_MIN_AUTO_ROWS - 1, 1024), dtype=torch.bfloat16)
     out_small = torch.empty((NVFP4_FUSED_ACT_MIN_AUTO_ROWS - 1, 512), dtype=torch.bfloat16)
-    inter_large = torch.empty((NVFP4_FUSED_ACT_MIN_AUTO_ROWS, 1024), dtype=torch.bfloat16)
-    out_large = torch.empty((NVFP4_FUSED_ACT_MIN_AUTO_ROWS, 512), dtype=torch.bfloat16)
+    inter_relu2_min = torch.empty((NVFP4_FUSED_ACT_MIN_AUTO_ROWS, 1024), dtype=torch.bfloat16)
+    out_relu2_min = torch.empty((NVFP4_FUSED_ACT_MIN_AUTO_ROWS, 512), dtype=torch.bfloat16)
+    inter_mid = torch.empty((NVFP4_FUSED_GATED_MIN_AUTO_ROWS - 1, 1024), dtype=torch.bfloat16)
+    out_mid = torch.empty((NVFP4_FUSED_GATED_MIN_AUTO_ROWS - 1, 512), dtype=torch.bfloat16)
+    inter_gated_min = torch.empty((NVFP4_FUSED_GATED_MIN_AUTO_ROWS, 1024), dtype=torch.bfloat16)
+    out_gated_min = torch.empty((NVFP4_FUSED_GATED_MIN_AUTO_ROWS, 512), dtype=torch.bfloat16)
 
+    # Ungated relu2 NVFP4 activates at NVFP4_FUSED_ACT_MIN_AUTO_ROWS (81);
+    # gated silu_and_mul / swigluoai NVFP4 activates at NVFP4_FUSED_GATED_MIN_AUTO_ROWS (256).
     assert not supports_fused_act_nvfp4_down(
-        inter_small, w_nvfp4, out_small, activation="silu_and_mul", activation_mode="auto", down_bias=None
+        inter_small, w_nvfp4, out_small, activation="relu2", activation_mode="auto", down_bias=None
     )
     assert supports_fused_act_nvfp4_down(
-        inter_large, w_nvfp4, out_large, activation="silu_and_mul", activation_mode="auto", down_bias=None
+        inter_relu2_min, w_nvfp4, out_relu2_min, activation="relu2", activation_mode="auto", down_bias=None
+    )
+    assert not supports_fused_act_nvfp4_down(
+        inter_relu2_min, w_nvfp4, out_relu2_min, activation="silu_and_mul", activation_mode="auto", down_bias=None
+    )
+    assert not supports_fused_act_nvfp4_down(
+        inter_mid, w_nvfp4, out_mid, activation="silu_and_mul", activation_mode="auto", down_bias=None
+    )
+    assert supports_fused_act_nvfp4_down(
+        inter_gated_min, w_nvfp4, out_gated_min, activation="silu_and_mul", activation_mode="auto", down_bias=None
     )
     assert supports_fused_act_nvfp4_down(
         inter_small, w_nvfp4, out_small, activation="silu_and_mul", activation_mode="quantized", down_bias=None
@@ -171,24 +195,27 @@ def test_support_predicates_geometry_and_mode_gating() -> None:
         session=native_session,
     )
     assert not supports_fused_act_nvfp4_down(
-        inter_large, w_nvfp4, out_large, activation="silu_and_mul", activation_mode="a16", down_bias=None
+        inter_gated_min, w_nvfp4, out_gated_min, activation="silu_and_mul", activation_mode="a16", down_bias=None
     )
     assert not supports_fused_act_nvfp4_down(
-        inter_large, w_nvfp4_no_scale, out_large, activation="silu_and_mul", activation_mode="auto", down_bias=None
+        inter_gated_min, w_nvfp4_no_scale, out_gated_min, activation="silu_and_mul", activation_mode="auto", down_bias=None
     )
     assert not supports_fused_act_nvfp4_down(
-        inter_large,
+        inter_gated_min, w_nvfp4, out_gated_min, activation="gelu_and_mul", activation_mode="auto", down_bias=None
+    )
+    assert not supports_fused_act_nvfp4_down(
+        inter_gated_min,
         w_nvfp4,
-        out_large,
+        out_gated_min,
         activation="silu_and_mul",
         activation_mode="auto",
         down_bias=None,
         round_silu=False,
     )
     assert not supports_fused_act_nvfp4_down(
-        inter_large,
+        inter_gated_min,
         w_nvfp4,
-        out_large,
+        out_gated_min,
         activation="swigluoai",
         activation_mode="auto",
         down_bias=None,
@@ -212,6 +239,24 @@ def test_support_predicates_geometry_and_mode_gating() -> None:
     assert not supports_fused_act_mxfp8_down(
         inter_mx_large, w_mxfp8, out_mx_large, activation="relu2", activation_mode="a16", down_bias=None
     )
+    assert not supports_fused_act_mxfp8_down(
+        inter_mx_large,
+        w_mxfp8,
+        out_mx_large,
+        activation="relu2",
+        activation_mode="auto",
+        down_bias=None,
+        activation_scale=torch.ones((1,), dtype=torch.float32),
+    )
+    for unsupported_mx_act in ("silu_and_mul", "gelu_and_mul", "swigluoai"):
+        assert not supports_fused_act_mxfp8_down(
+            inter_mx_large,
+            w_mxfp8,
+            out_mx_large,
+            activation=unsupported_mx_act,
+            activation_mode="auto",
+            down_bias=None,
+        )
 
 
 def test_prepared_mlp_and_ungated_mlp_select_fused_act_down() -> None:
@@ -224,14 +269,14 @@ def test_prepared_mlp_and_ungated_mlp_select_fused_act_down() -> None:
 
     session = _DummySession()
 
-    # 1) PreparedMLP NVFP4 large M -> selects PreparedFusedActDown (w31)
-    m_large = 128
+    # 1) PreparedMLP NVFP4 large M (>= 256) -> selects PreparedFusedActDown (w31)
+    m_gated = 256
     mlp_nvfp4 = PreparedMLP(
-        torch.empty((m_large, hidden), dtype=torch.bfloat16),
+        torch.empty((m_gated, hidden), dtype=torch.bfloat16),
         MLPWeights(w_gu_nvfp4, w_down_nvfp4),
-        torch.empty((m_large, 2 * inter), dtype=torch.bfloat16),
-        torch.empty((m_large, inter), dtype=torch.bfloat16),
-        torch.empty((m_large, hidden), dtype=torch.bfloat16),
+        torch.empty((m_gated, 2 * inter), dtype=torch.bfloat16),
+        torch.empty((m_gated, inter), dtype=torch.bfloat16),
+        torch.empty((m_gated, hidden), dtype=torch.bfloat16),
         session=session,
         name="mlp_nvfp4_large",
         workspace=None,
@@ -243,31 +288,43 @@ def test_prepared_mlp_and_ungated_mlp_select_fused_act_down() -> None:
     assert mlp_nvfp4.fused_act_down.recipe == "nvfp4"
     assert mlp_nvfp4.fused_act_down.activation == "silu_and_mul"
     assert mlp_nvfp4.fused_act_down.act_plan.query.w13_layout == "w31"
+    nvfp4_act_plan = mlp_nvfp4.fused_act_down.act_plan
+    assert (
+        len(
+            tuple(
+                nvfp4_act_plan.contract.iterate(
+                    nvfp4_act_plan.contract.configure(nvfp4_act_plan.query, device=None)
+                )
+            )
+        )
+        == 1
+    )
 
-    # 2) PreparedMLP NVFP4 small M auto -> falls back to unfused path (preserves A16 TC-GEMV)
-    m_small = 16
-    mlp_nvfp4_small = PreparedMLP(
-        torch.empty((m_small, hidden), dtype=torch.bfloat16),
+    # 2) PreparedMLP NVFP4 M=128 auto stays unfused (below gated crossover 256)
+    m_mid = 128
+    mlp_nvfp4_mid = PreparedMLP(
+        torch.empty((m_mid, hidden), dtype=torch.bfloat16),
         MLPWeights(w_gu_nvfp4, w_down_nvfp4),
-        torch.empty((m_small, 2 * inter), dtype=torch.bfloat16),
-        torch.empty((m_small, inter), dtype=torch.bfloat16),
-        torch.empty((m_small, hidden), dtype=torch.bfloat16),
+        torch.empty((m_mid, 2 * inter), dtype=torch.bfloat16),
+        torch.empty((m_mid, inter), dtype=torch.bfloat16),
+        torch.empty((m_mid, hidden), dtype=torch.bfloat16),
         session=session,
-        name="mlp_nvfp4_small",
+        name="mlp_nvfp4_mid",
         workspace=None,
         activation_mode="auto",
     )
-    assert mlp_nvfp4_small.fused_act_down is None
-    assert mlp_nvfp4_small.activation_plan is not None
+    assert mlp_nvfp4_mid.fused_act_down is None
+    assert mlp_nvfp4_mid.activation_plan is not None
 
-    # 3) PreparedUngatedMLP relu2 NVFP4 -> selects PreparedFusedActDown
+    # 3) PreparedUngatedMLP relu2 NVFP4 at M=81 -> selects PreparedFusedActDown
+    m_relu2 = NVFP4_FUSED_ACT_MIN_AUTO_ROWS
     ungated_nvfp4 = PreparedUngatedMLP(
-        torch.empty((m_large, hidden), dtype=torch.bfloat16),
+        torch.empty((m_relu2, hidden), dtype=torch.bfloat16),
         w_up_nvfp4,
         w_down_nvfp4,
-        torch.empty((m_large, inter), dtype=torch.bfloat16),
-        torch.empty((m_large, inter), dtype=torch.bfloat16),
-        torch.empty((m_large, hidden), dtype=torch.bfloat16),
+        torch.empty((m_relu2, inter), dtype=torch.bfloat16),
+        torch.empty((m_relu2, inter), dtype=torch.bfloat16),
+        torch.empty((m_relu2, hidden), dtype=torch.bfloat16),
         activation="relu2",
         session=session,
         name="ungated_nvfp4",
@@ -281,12 +338,12 @@ def test_prepared_mlp_and_ungated_mlp_select_fused_act_down() -> None:
 
     # 4) PreparedUngatedMLP relu2 MXFP8 -> selects PreparedFusedActDown (w13)
     ungated_mxfp8 = PreparedUngatedMLP(
-        torch.empty((m_large, hidden), dtype=torch.bfloat16),
+        torch.empty((m_mid, hidden), dtype=torch.bfloat16),
         w_up_mxfp8,
         w_down_mxfp8,
-        torch.empty((m_large, inter), dtype=torch.bfloat16),
-        torch.empty((m_large, inter), dtype=torch.bfloat16),
-        torch.empty((m_large, hidden), dtype=torch.bfloat16),
+        torch.empty((m_mid, inter), dtype=torch.bfloat16),
+        torch.empty((m_mid, inter), dtype=torch.bfloat16),
+        torch.empty((m_mid, hidden), dtype=torch.bfloat16),
         activation="relu2",
         session=session,
         name="ungated_mxfp8",
@@ -297,6 +354,35 @@ def test_prepared_mlp_and_ungated_mlp_select_fused_act_down() -> None:
     assert ungated_mxfp8.activation_plan is None
     assert ungated_mxfp8.fused_act_down.recipe == "mxfp8"
     assert ungated_mxfp8.fused_act_down.act_plan.query.w13_layout == "w13"
+    mxfp8_act_plan = ungated_mxfp8.fused_act_down.act_plan
+    assert (
+        len(
+            tuple(
+                mxfp8_act_plan.contract.iterate(
+                    mxfp8_act_plan.contract.configure(mxfp8_act_plan.query, device=None)
+                )
+            )
+        )
+        == 1
+    )
+
+    # 5) PreparedUngatedMLP relu2 MXFP8 with explicit down_activation_scale falls back cleanly.
+    ungated_mxfp8_scaled = PreparedUngatedMLP(
+        torch.empty((m_mid, hidden), dtype=torch.bfloat16),
+        w_up_mxfp8,
+        w_down_mxfp8,
+        torch.empty((m_mid, inter), dtype=torch.bfloat16),
+        torch.empty((m_mid, inter), dtype=torch.bfloat16),
+        torch.empty((m_mid, hidden), dtype=torch.bfloat16),
+        activation="relu2",
+        session=session,
+        name="ungated_mxfp8_scaled",
+        workspace=None,
+        activation_mode="auto",
+        down_activation_scale=torch.ones((1,), dtype=torch.float32),
+    )
+    assert ungated_mxfp8_scaled.fused_act_down is None
+    assert ungated_mxfp8_scaled.activation_plan is not None
 
 
 def test_prepared_rope_kv_moe_combine_mhc_declarations() -> None:
@@ -326,11 +412,50 @@ def test_prepared_rope_kv_moe_combine_mhc_declarations() -> None:
     fn_writer = writer.functional()
     assert fn_writer.plan is writer.plan
 
-    # 2) PreparedMoeCombineNorm
+    # Reject mismatched or unsupported QK norm weight dtypes.
+    with pytest.raises(ValueError, match="k_norm_weight dtype"):
+        PreparedFusedRoPENVFP4KVWriter(
+            torch.empty((m, hq, d), dtype=torch.bfloat16),
+            torch.empty((m, hkv, d), dtype=torch.bfloat16),
+            torch.empty((m, hkv, d), dtype=torch.bfloat16),
+            torch.empty((m, hq, d), dtype=torch.bfloat16),
+            torch.empty((4, p, hkv, d // 2), dtype=torch.uint8),
+            torch.empty((4, p, hkv, d // 2), dtype=torch.uint8),
+            torch.empty((4, p, hkv, d // 16), dtype=torch.uint8),
+            torch.empty((4, p, hkv, d // 16), dtype=torch.uint8),
+            torch.empty((m,), dtype=torch.int64),
+            torch.empty((m,), dtype=torch.int64),
+            torch.empty((d // 2,), dtype=torch.float32),
+            session=session,
+            name="rope_nvfp4_kv_bad_mismatch",
+            q_norm_weight=torch.empty((d,), dtype=torch.bfloat16),
+            k_norm_weight=torch.empty((d,), dtype=torch.float32),
+        )
+    with pytest.raises(ValueError, match="q_norm_weight dtype"):
+        PreparedFusedRoPENVFP4KVWriter(
+            torch.empty((m, hq, d), dtype=torch.bfloat16),
+            torch.empty((m, hkv, d), dtype=torch.bfloat16),
+            torch.empty((m, hkv, d), dtype=torch.bfloat16),
+            torch.empty((m, hq, d), dtype=torch.bfloat16),
+            torch.empty((4, p, hkv, d // 2), dtype=torch.uint8),
+            torch.empty((4, p, hkv, d // 2), dtype=torch.uint8),
+            torch.empty((4, p, hkv, d // 16), dtype=torch.uint8),
+            torch.empty((4, p, hkv, d // 16), dtype=torch.uint8),
+            torch.empty((m,), dtype=torch.int64),
+            torch.empty((m,), dtype=torch.int64),
+            torch.empty((d // 2,), dtype=torch.float32),
+            session=session,
+            name="rope_nvfp4_kv_bad_fp16",
+            q_norm_weight=torch.empty((d,), dtype=torch.float16),
+            k_norm_weight=torch.empty((d,), dtype=torch.float16),
+        )
+
+    # 2) PreparedMoeCombineNorm: priming synthesizes in-bounds unpermute_indices.
     h, top_k = 1024, 8
+    bad_unpermute = torch.full((m, top_k), 999999, dtype=torch.int32)
     moe_cn = PreparedMoeCombineNorm(
         torch.empty((m * top_k, h), dtype=torch.bfloat16),
-        torch.empty((m, top_k), dtype=torch.int32),
+        bad_unpermute,
         torch.empty((m, top_k), dtype=torch.float32),
         torch.empty((m, h), dtype=torch.bfloat16),
         session=session,
@@ -341,22 +466,57 @@ def test_prepared_rope_kv_moe_combine_mhc_declarations() -> None:
     )
     assert moe_cn.plan.component_id == "moe.combine_norm"
     assert len(tuple(moe_cn.plan.contract.iterate(moe_cn.plan.contract.configure(moe_cn.plan.query, device=None)))) == 1
+    moe_req = next(req for req in session.requests if req.name == "moe_combine_norm")
+    seen_moe_indices = []
+    moe_call = moe_req.prepare_call(
+        SimpleNamespace(run=lambda _eo, idx, *_a, **_kw: seen_moe_indices.append(idx))
+    )
+    moe_call.run()
+    assert len(seen_moe_indices) == 1
+    assert int(seen_moe_indices[0].min()) >= 0
+    assert int(seen_moe_indices[0].max()) < m * top_k
+    assert moe_call.priming_owners == (seen_moe_indices[0],)
     moe_cn.functional()
     assert moe_cn.output is None
 
-    # 3) PreparedMHCCombineNormMXFP8
-    mhc_cn = PreparedMHCCombineNormMXFP8(
+    # 3) PreparedMHCCombineNormMXFP8: lazy priming outputs and bound/functional finalization.
+    mhc_session = _DummySession()
+    mhc_cn_fn = PreparedMHCCombineNormMXFP8(
         torch.empty((m, 4, h), dtype=torch.bfloat16),
         torch.empty((h,), dtype=torch.bfloat16),
-        session=session,
-        name="mhc_combine_norm_mxfp8",
+        session=mhc_session,
+        name="mhc_combine_norm_mxfp8_fn",
         pre_mix=torch.empty((m, 4), dtype=torch.float32),
         emit_norm_bf16=True,
     )
-    assert mhc_cn.plan.component_id == "norm.mhc_combine_norm_mxfp8"
-    assert len(tuple(mhc_cn.plan.contract.iterate(mhc_cn.plan.contract.configure(mhc_cn.plan.query, device=None)))) == 1
-    mhc_cn.functional()
-    assert mhc_cn._bound_outputs is None
+    assert mhc_cn_fn.plan.component_id == "norm.mhc_combine_norm_mxfp8"
+    assert len(tuple(mhc_cn_fn.plan.contract.iterate(mhc_cn_fn.plan.contract.configure(mhc_cn_fn.plan.query, device=None)))) == 1
+    # No eager output allocation before priming/finalization.
+    assert mhc_cn_fn._bound_outputs is None
+    mhc_req = next(req for req in mhc_session.requests if req.name == "mhc_combine_norm_mxfp8_fn")
+    mhc_call = mhc_req.prepare_call(SimpleNamespace(run=lambda *_a, **_kw: None))
+    assert mhc_call.owners == ()
+    assert len(mhc_call.priming_owners) == 3
+    mhc_cn_fn.functional()
+    for cb in mhc_session.finalizers:
+        cb()
+    assert mhc_cn_fn._bound_outputs is None
+
+    mhc_bound_session = _DummySession()
+    mhc_cn_bound = PreparedMHCCombineNormMXFP8(
+        torch.empty((m, 4, h), dtype=torch.bfloat16),
+        torch.empty((h,), dtype=torch.bfloat16),
+        session=mhc_bound_session,
+        name="mhc_combine_norm_mxfp8_bound",
+        pre_mix=torch.empty((m, 4), dtype=torch.float32),
+        emit_norm_bf16=True,
+    )
+    assert mhc_cn_bound._bound_outputs is None
+    for cb in mhc_bound_session.finalizers:
+        cb()
+    assert mhc_cn_bound._bound_outputs is not None
+    assert mhc_cn_bound._bound_outputs[2] is not None
+    assert mhc_cn_bound._bound_outputs[3] is None
 
 
 def test_concurrent_shared_expert_accepts_fused_act_down_wiring(monkeypatch) -> None:
@@ -486,6 +646,61 @@ def test_concurrent_shared_expert_accepts_fused_act_down_wiring(monkeypatch) -> 
     assert cse_fn.streamk_offset == 0
     assert cse_fn.streamk_nbytes == 0
 
+    # Exercise PreparedMLP with finite swiglu_limit and both GLM53 default (1.0, 0.0)
+    # and OAI (1.702, 1.0) alpha/beta overrides inside ConcurrentSharedExpert.
+    w_gu_nvfp4 = _cpu_nvfp4_weight(2 * inter, hidden)
+    for tag, limit, alpha, beta in (
+        ("glm53", 10.0, 1.0, 0.0),
+        ("oai", 7.0, 1.702, 1.0),
+    ):
+        arena_swi = _FakeArena()
+        session_swi = _DummySession()
+        mlp_swi = PreparedMLP(
+            torch.empty((m, hidden), dtype=torch.bfloat16),
+            MLPWeights(w_gu_nvfp4, w_down_nvfp4),
+            torch.empty((m, 2 * inter), dtype=torch.bfloat16),
+            torch.empty((m, inter), dtype=torch.bfloat16),
+            torch.empty((m, hidden), dtype=torch.bfloat16),
+            session=session_swi,
+            name=f"shared_swigluoai_{tag}",
+            workspace=arena_swi,
+            swiglu_limit=limit,
+            swiglu_alpha=alpha,
+            swiglu_beta=beta,
+            activation_mode="quantized",
+        )
+        assert isinstance(mlp_swi.fused_act_down, PreparedFusedActDown)
+        assert mlp_swi.fused_act_down.activation == "swigluoai"
+        cse_swi = ConcurrentSharedExpert(
+            mlp_swi,
+            parallel_plans=(mlp_swi.up_projection.plan,),
+            session=session_swi,
+            workspace=arena_swi,
+        ).functional(session=session_swi)
+        assert cse_swi.scale_kinds[1] == 4
+        assert cse_swi.limit == limit
+        assert cse_swi.swiglu_alpha == alpha
+        assert cse_swi.swiglu_beta == beta
+        req_swi = max(
+            max(req.plan.memory_requirements().scratch_nbytes for req in session_swi.requests),
+            arena_swi.parallel_nbytes(lambda plan: plan.memory_requirements().scratch_nbytes),
+        )
+        arena_swi.reserve(req_swi)
+        arena_swi.trim(req_swi)
+        arena_swi.freeze()
+        arena_swi.finalize()
+
+        start_args = []
+        join_args = []
+        with monkeypatch.context() as mp:
+            mp.setattr(expert_overlap, "_start_shared_expert", lambda *args: start_args.append(args))
+            mp.setattr(expert_overlap, "_join_shared_expert", lambda *args: join_args.append(args))
+            src = torch.empty((m, hidden), dtype=torch.bfloat16)
+            pending = cse_swi.start(src)
+            cse_swi.finish(pending, torch.zeros_like(src))
+        assert start_args[0][-2:] == (alpha, beta)
+        assert join_args[0][-2:] == (alpha, beta)
+
 
 def test_prepared_fused_act_down_prepare_gemm_preserves_arena_envelope() -> None:
     hidden, inter, m = 512, 1024, 128
@@ -517,3 +732,87 @@ def test_prepared_fused_act_down_prepare_gemm_preserves_arena_envelope() -> None
     for base in call_sk.priming_owners:
         assert base.untyped_storage().data_ptr() != arena.tensor.untyped_storage().data_ptr()
     assert proj.encoded_bases is not None
+
+    # Fixed torch.Tensor workspace bounds query.workspace_nbytes, validates alignment/size,
+    # and keeps priming-only activation bases out of owners.
+    ws_fixed = torch.empty(4096, dtype=torch.uint8)
+    session_fixed = _DummySession()
+    proj_fixed = PreparedFusedActDown(
+        torch.empty((m, 2 * inter), dtype=torch.bfloat16),
+        w_down_nvfp4,
+        torch.empty((m, hidden), dtype=torch.bfloat16),
+        activation="swigluoai",
+        session=session_fixed,
+        name="fused_act_fixed_ws",
+        workspace=ws_fixed,
+    )
+    assert proj_fixed.plan.query.workspace_nbytes == 4096
+    assert proj_fixed._oai_kwargs == {}
+    gemm_req_fixed = next(req for req in session_fixed.requests if req.name == "fused_act_fixed_ws")
+    call_fixed = gemm_req_fixed.prepare_call(SimpleNamespace(required_workspace=4096, run=lambda *a: None))
+    assert len(call_fixed.priming_owners) == 2
+    owner_ids = {id(obj) for obj in call_fixed.owners}
+    for base in call_fixed.priming_owners:
+        assert id(base) not in owner_ids
+    with pytest.raises(ValueError, match="smaller than required candidate workspace"):
+        gemm_req_fixed.prepare_call(SimpleNamespace(required_workspace=8192, run=lambda *a: None))
+
+    # Benchmark call produces non-zero NVFP4 inputs (0x22 = +1.0) and exposes a produce callback.
+    bench_call = gemm_req_fixed.benchmark_call(SimpleNamespace(required_workspace=0, run=lambda *a: None))
+    assert bench_call.produce is not None
+    bench_call.produce()
+    tq_bench, tsf_bench = bench_call.owners[0], bench_call.owners[1]
+    assert torch.all(tq_bench == 0x22)
+    assert torch.all(tsf_bench == 0x38)
+
+    # Off-arena workspace=None also keeps priming bases out of owners.
+    session_none = _DummySession()
+    PreparedFusedActDown(
+        torch.empty((m, 2 * inter), dtype=torch.bfloat16),
+        w_down_nvfp4,
+        torch.empty((m, hidden), dtype=torch.bfloat16),
+        activation="silu_and_mul",
+        session=session_none,
+        name="fused_act_none_ws",
+        workspace=None,
+    )
+    gemm_req_none = next(req for req in session_none.requests if req.name == "fused_act_none_ws")
+    call_none = gemm_req_none.prepare_call(SimpleNamespace(required_workspace=0, run=lambda *a: None))
+    assert len(call_none.priming_owners) == 2
+    none_owner_ids = {id(obj) for obj in call_none.owners}
+    for base in call_none.priming_owners:
+        assert id(base) not in none_owner_ids
+
+    # Invalid tensor workspaces (bad dtype / unaligned length) and MXFP8 activation_scale fail loudly.
+    with pytest.raises(ValueError, match="4-byte-aligned"):
+        PreparedFusedActDown(
+            torch.empty((m, 2 * inter), dtype=torch.bfloat16),
+            w_down_nvfp4,
+            torch.empty((m, hidden), dtype=torch.bfloat16),
+            activation="silu_and_mul",
+            session=_DummySession(),
+            name="bad_ws_len",
+            workspace=torch.empty(10, dtype=torch.uint8),
+        )
+    with pytest.raises(ValueError, match="4-byte-aligned"):
+        PreparedFusedActDown(
+            torch.empty((m, 2 * inter), dtype=torch.bfloat16),
+            w_down_nvfp4,
+            torch.empty((m, hidden), dtype=torch.bfloat16),
+            activation="silu_and_mul",
+            session=_DummySession(),
+            name="bad_ws_dtype",
+            workspace=torch.empty(64, dtype=torch.float32),
+        )
+    w_down_mxfp8 = _cpu_mxfp8_weight(hidden, inter)
+    with pytest.raises(ValueError, match="does not support activation_scale"):
+        PreparedFusedActDown(
+            torch.empty((m, inter), dtype=torch.bfloat16),
+            w_down_mxfp8,
+            torch.empty((m, hidden), dtype=torch.bfloat16),
+            activation="relu2",
+            session=_DummySession(),
+            name="bad_mx_scale",
+            workspace=None,
+            activation_scale=torch.ones((1,), dtype=torch.float32),
+        )

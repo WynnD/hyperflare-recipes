@@ -1194,24 +1194,37 @@ class PreparedMoeCombineNorm:
                 fast_math=bool(fast_math),
             )
         )
+        def _prepare_call(state):
+            num_rows = max(int(expert_outputs.shape[0]), 1)
+            safe_indices = (
+                torch.arange(
+                    unpermute_indices.numel(),
+                    dtype=unpermute_indices.dtype,
+                    device=unpermute_indices.device,
+                ).reshape(unpermute_indices.shape)
+                % num_rows
+            )
+            return PreparedCall(
+                run=lambda: state.run(
+                    expert_outputs,
+                    safe_indices,
+                    expert_weights,
+                    output,
+                    shared_expert=shared_expert,
+                    residual=residual,
+                    norm_weight=norm_weight,
+                    eps=self.eps,
+                ),
+                output=output,
+                priming_owners=(safe_indices,),
+            )
+
         declare(
             session,
             (
                 self.plan.request(
                     name=name,
-                    prepare_call=lambda state: PreparedCall(
-                        run=lambda: state.run(
-                            expert_outputs,
-                            unpermute_indices,
-                            expert_weights,
-                            output,
-                            shared_expert=shared_expert,
-                            residual=residual,
-                            norm_weight=norm_weight,
-                            eps=self.eps,
-                        ),
-                        output=output,
-                    ),
+                    prepare_call=_prepare_call,
                 ),
             ),
         )

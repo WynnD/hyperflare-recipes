@@ -759,6 +759,16 @@ class PreparedFusedRoPENVFP4KVWriter:
         if (q_norm_weight is None) != (k_norm_weight is None):
             raise ValueError("q_norm_weight and k_norm_weight must both be provided or both be None")
         has_qk_norm = q_norm_weight is not None
+        if has_qk_norm:
+            if q_norm_weight.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(
+                    f"q_norm_weight dtype must be bfloat16 or float32, got {q_norm_weight.dtype}"
+                )
+            if k_norm_weight.dtype != q_norm_weight.dtype:
+                raise ValueError(
+                    f"k_norm_weight dtype ({k_norm_weight.dtype}) must match "
+                    f"q_norm_weight dtype ({q_norm_weight.dtype})"
+                )
         norm_weight_bf16 = bool(has_qk_norm and q_norm_weight.dtype == torch.bfloat16)
         record_numeric_tensor(inv_freq)
         if q_norm_weight is not None:

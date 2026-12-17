@@ -233,7 +233,7 @@ class PreparedUngatedMLP:
             or supports_fused_act_mxfp8_down(
                 intermediate, down_weight, output,
                 activation="relu2", activation_mode=activation_mode,
-                down_bias=down_bias, session=session,
+                down_bias=down_bias, activation_scale=down_scale, session=session,
             )
         ):
             self.fused_act_down = PreparedFusedActDown(
