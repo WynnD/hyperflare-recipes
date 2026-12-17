@@ -2893,7 +2893,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         prefill_scratch_options = dict(
             engram_chunk_rows=prefill_engram_chunk_rows,
             share_engram_residual=share_engram_residual,
-            engram_full_projection=load_engram_full,
+            engram_full_projection=(
+                load_engram_full and (coordinator is None or not coordinator.spans_hosts)
+            ),
         )
         split_count = 0 if policy is None else int(policy.memory.scratch_pool_split)
         if split_count > 1:
