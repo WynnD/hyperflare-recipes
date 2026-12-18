@@ -3682,7 +3682,7 @@ class PreparedVocabularyBlockVerification:
         sample_limits=None,
         point_mass_proposal=False,
         correction_block: int = DEFAULT_VERIFY_CORRECTION_BLOCK,
-        fused_summary: bool = True,
+        fused_summary: bool = False,
     ):
         self.point_mass_proposal = bool(point_mass_proposal)
         self.deferred_norm = target_norm_stats is not None
