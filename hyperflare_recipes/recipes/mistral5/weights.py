@@ -273,12 +273,16 @@ def _pack_mxfp8_weight(
     from b12x.gemm.blockscaled import pack_weight
 
     rows, cols = (int(d) for d in qweight_src.shape)
-    if allocate is not None and cols % 128 == 0:
+    # b12x pack_weight(recipe="mxfp8", k_alignment=128) borrows contiguous inputs only when
+    # cols is 128-aligned (and scale_rows only when retain_scale_rows=True); otherwise it
+    # allocates fresh storage via ``allocate`` and discards the input buffers.
+    k_aligned = cols % 128 == 0
+    if allocate is not None and k_aligned:
         qweight = allocate((rows, cols), dtype=torch.float8_e4m3fn, device=qweight_src.device)
         qweight.copy_(qweight_src)
     else:
         qweight = qweight_src.contiguous()
-    if allocate is not None and retain_scale_rows and cols % 128 == 0:
+    if allocate is not None and retain_scale_rows and k_aligned:
         e8m0 = allocate((rows, cols // 32), dtype=torch.uint8, device=e8m0_src.device)
         e8m0.copy_(e8m0_src)
     else:
@@ -1153,14 +1157,14 @@ class Mistral5WeightLoader(DirectWeightLoader):
                 w_stage,
                 scale_stage,
                 allocate=allocate,
-                retain_scale_rows=True,
+                retain_scale_rows=False,
                 validate_scales=self.validate_scales,
             )
         return quantize_bf16_with_qscale_to_mxfp8(
             w_stage,
             scale_stage,
             allocate=allocate,
-            retain_scale_rows=True,
+            retain_scale_rows=False,
             validate_scales=self.validate_scales,
         )
 
@@ -1292,7 +1296,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
                 temporary=True,
             )
             wqkv_gate = quantize_bf16_linear_as_mxfp8(
-                wqkv_bf16, allocate=alloc, rows_per_chunk=1024
+                wqkv_bf16, allocate=alloc, rows_per_chunk=1024, retain_scale_rows=False
             )
             del wqkv_bf16
         else:
@@ -1313,7 +1317,9 @@ class Mistral5WeightLoader(DirectWeightLoader):
         elif quantize_mxfp8:
             alloc = None if temporary else persistent_empty
             wo_bf16 = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=True)
-            wo = quantize_bf16_linear_as_mxfp8(wo_bf16, allocate=alloc, rows_per_chunk=1024)
+            wo = quantize_bf16_linear_as_mxfp8(
+                wo_bf16, allocate=alloc, rows_per_chunk=1024, retain_scale_rows=False
+            )
             del wo_bf16
         else:
             wo = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=temporary)
@@ -1526,14 +1532,20 @@ class Mistral5WeightLoader(DirectWeightLoader):
             ):
                 raise ValueError(f"{ep}: unexpected MXFP4 expert geometry or dtype")
 
-        # b12x W4A8 preparation repacks logical FP4 weights and UE8M0 scales in place,
-        # so the buffers must reside in persistent storage unless the caller marks them temporary.
-        alloc = torch.empty if temporary else persistent_empty
-        scale_alloc = torch.empty if (temporary or use_csf) else persistent_empty
-        w1 = alloc((count, local, latent // 2), dtype=torch.uint8, device=self.device)
-        s1 = scale_alloc((count, local, latent // 32), dtype=torch.uint8, device=self.device)
-        w2 = alloc((count, latent, local // 2), dtype=torch.uint8, device=self.device)
-        s2 = scale_alloc((count, latent, local // 32), dtype=torch.uint8, device=self.device)
+        # b12x W4A8 preparation repacks logical FP4 weights and UE8M0 scales in place only when
+        # the logical (N, K) matrix is 256x128 tile-aligned (and scales are not CSF-compressed);
+        # unaligned or CSF-compressed buffers allocate fresh storage via ``allocate`` and discard
+        # the inputs, so stage those transiently.
+        w1_has_tail = prepare_b12x and (local % 256 != 0 or latent % 128 != 0)
+        w2_has_tail = prepare_b12x and (latent % 256 != 0 or local % 128 != 0)
+        w1_alloc = torch.empty if (temporary or w1_has_tail) else persistent_empty
+        s1_alloc = torch.empty if (temporary or w1_has_tail or use_csf) else persistent_empty
+        w2_alloc = torch.empty if (temporary or w2_has_tail) else persistent_empty
+        s2_alloc = torch.empty if (temporary or w2_has_tail or use_csf) else persistent_empty
+        w1 = w1_alloc((count, local, latent // 2), dtype=torch.uint8, device=self.device)
+        s1 = s1_alloc((count, local, latent // 32), dtype=torch.uint8, device=self.device)
+        w2 = w2_alloc((count, latent, local // 2), dtype=torch.uint8, device=self.device)
+        s2 = s2_alloc((count, latent, local // 32), dtype=torch.uint8, device=self.device)
         if valid < local:
             w1[:, valid:, :].zero_()
             s1[:, valid:, :].fill_(127)
@@ -1593,8 +1605,11 @@ class Mistral5WeightLoader(DirectWeightLoader):
             geometry=moe.MoEGeometry(num_experts=count, hidden_size=latent, intermediate_size=local),
             **plan_kwargs,
         )
-        ones_cpu = torch.ones((count,), dtype=torch.float32, device=self.device)
-        ones = ones_cpu if temporary else persistent_copy(ones_cpu)
+        ones = (
+            torch.ones((count,), dtype=torch.float32, device=self.device)
+            if temporary
+            else persistent_empty((count,), dtype=torch.float32, device=self.device).fill_(1.0)
+        )
         record_numeric_tensor(ones)
         packed = moe.PackedWeights(
             w13=w1,
