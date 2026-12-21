@@ -5,11 +5,12 @@
 
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass, replace
 import json
 import struct
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 import torch
@@ -17,8 +18,10 @@ import torch
 from hyperflare_recipes.components.exl3 import (
     EXL3_MUL1_SENTINEL,
     EXL3EmbeddingWeight,
+    EXL3RoutedExpertsWeight,
     EXL3TrellisWeight,
     PreparedEXL3Embedding,
+    PreparedEXL3RoutedExperts,
     TrellisProjection,
     _EXL3MoEStreamPool,
     _TrellisStreamPool,
@@ -169,26 +172,49 @@ def test_exl3_bitrate_and_sentinel_validation():
         validate_mul1_sentinel(torch.zeros((2,), dtype=torch.int32), name="vec")
 
     assert is_exl3_quantization({"quant_method": "exl3"})
-    assert is_exl3_quantization({"quant_method": "EXL3"})
+    assert is_exl3_quantization(MappingProxyType({"quant_method": "EXL3"}))
     assert not is_exl3_quantization({"quant_method": "fp8"})
     assert not is_exl3_quantization(None)
 
 
 def test_from_hf_dict_parses_and_enforces_validation_parity():
     raw = _sample_hf_nemochonk_config()
+    raw["text_config"]["num_hidden_layers"] = 5
+    raw["text_config"]["moe_use_load_balancing_bias"] = False
+    raw["text_config"]["rope_theta"] = 500_000.0
+    raw["text_config"]["gdp_decay_lower_bound"] = 0.01
     cfg = Mistral5Config.from_hf_dict(raw)
     assert cfg.is_hf_exl3 is True
     assert cfg.dsa.fp8_kv_cache is True
     assert cfg.mtp is not None and cfg.mtp.dsa is not None and cfg.mtp.dsa.fp8_kv_cache is False
     assert cfg.vision is None
     assert cfg.n_layers == 5 and len(cfg.blocks) == 3
+    assert cfg.moe.use_load_balancing_bias is False
+    assert cfg.rope_theta == 500_000.0
+    assert cfg.gdp.decay_lower_bound == pytest.approx(0.01)
 
     for field, value, match in (
+        ("num_hidden_layers", 4, "disagrees with num_hidden_layers=4"),
+        ("num_hidden_layers", True, "positive integer num_hidden_layers"),
         ("tie_word_embeddings", True, "tied_embeddings=True is not supported"),
         ("ffn_type", "swiglu", "Unsupported Mistral 5 ffn_type"),
         ("moe_router_bias_space", "invalid", "Unsupported Mistral 5 MoE router_bias_space"),
+        ("moe_renorm_strategy", "SOFTMAX", "Unsupported Mistral 5 MoE renorm_strategy"),
+        ("moe_use_load_balancing_bias", "yes", "requires boolean moe_use_load_balancing_bias"),
         ("moe_num_experts_per_tok", 513, "exceeds num_experts"),
         ("gdp_n_v_heads", 12, "equal QK and V heads"),
+        ("gdp_output_gate", "silu", "Unsupported Mistral 5 GDP output_gate"),
+        ("gdp_decay_activation", "exp", "Unsupported Mistral 5 GDP decay activation"),
+        ("gdp_decay_lower_bound", True, "requires numeric gdp_decay_lower_bound"),
+        ("dsa_sharing", "shared", "Unsupported Mistral 5 HF dsa_sharing"),
+        ("wide_residual_wide_embedding", True, "wide_embedding=True is not supported"),
+        ("rope_theta", True, "requires numeric rope_theta"),
+        ("mtp_norm_strategy", "custom", "Unsupported Mistral 5 MTP norm_strategy"),
+        ("mtp_is_moe", False, "EXL3 MTP requires mtp_is_moe=True"),
+        ("mtp_dsa_topk", True, "positive integer mtp_dsa_topk"),
+        ("mtp_dsa_n_heads", 0, "positive integer mtp_dsa_n_heads"),
+        ("mtp_dsa_head_dim", -1, "positive integer mtp_dsa_head_dim"),
+        ("mtp_dsa_norm_eps", False, "requires numeric mtp_dsa_norm_eps"),
         ("num_key_value_heads", 2, "requires n_kv_heads=1"),
     ):
         bad = _sample_hf_nemochonk_config()
@@ -366,22 +392,23 @@ def test_ampere_admission_rejects_mxfp4_and_allows_exl3(tmp_path):
     sm86 = (_gpu(0, capability=(8, 6), gib=24),)
     sm80 = (_gpu(0, capability=(8, 0), gib=80),)
 
-    # Official MXFP4 checkpoints must fail closed on Ampere GPUs.
+    # Official MXFP4 checkpoints must fail closed on Ampere GPUs (including heterogeneous sets).
+    hetero = (_gpu(0, capability=(8, 6), gib=24), _gpu(1, capability=(12, 0), gib=96))
     for alias in ("nemochonk-nano", "mistral5", "nemochonk-flash", "mistral5-flash"):
         ckpt = resolve(alias).checkpoint
-        for gpus in (sm86, sm80):
+        for gpus in (sm86, sm80, hetero):
             ctx = ParameterContext(
                 recipe=RECIPE,
                 checkpoint=ckpt,
                 root=RECIPE.parameters,
                 defaults=RECIPE.parameters,
-                world_size=1,
+                world_size=len(gpus),
                 gpus=gpus,
             )
             with pytest.raises(UsageError, match="only supported for EXL3 checkpoints"):
                 RECIPE.parameters.validate(ctx)
             with pytest.raises(UsageError, match="only supported for EXL3 checkpoints"):
-                RECIPE.parameters.filter_world_sizes((1,), ctx)
+                RECIPE.parameters.filter_world_sizes((len(gpus),), ctx)
 
     # EXL3 checkpoint is permitted on SM80/SM86 (and plans cleanly when ignition supports SM80/SM86).
     ckpt_dir = tmp_path / "exl3-plan"
@@ -522,16 +549,27 @@ def test_trellis_projection_staging_predicate_and_dtype_contract(monkeypatch):
         in_features=32,
         out_features=32,
     )
-    # FP16 source with contiguous BF16 output must reserve FP16 staging (unified predicate).
+    # FP16 source with contiguous BF16 output must reserve FP16 staging (unified predicate),
+    # and calling before explicit _finalize() must finalize cleanly rather than asserting.
     src = torch.zeros((4, 32), dtype=torch.float16)
     out = torch.zeros((4, 32), dtype=torch.bfloat16)
     proj = TrellisProjection(src, weight, out, session=session, name="test.fp16_to_bf16")
     assert proj._needs_staging is True
-    proj._finalize()
-    assert proj._staging is not None and proj._staging.dtype == torch.float16
+    assert proj._pool.rotated_f16 is None
     res = proj(src)
     assert res is out
+    assert proj._staging is not None and proj._staging.dtype == torch.float16
     assert captured_runs[-1] == {"in_dtype": torch.float16, "out_dtype": torch.float16}
+
+    # Runtime shape/dtype mismatches must fail closed rather than overrunning pool views.
+    with pytest.raises(ValueError, match="expects torch.float16 \\(4, 32\\) source"):
+        proj(torch.zeros((5, 32), dtype=torch.float16))
+    with pytest.raises(ValueError, match="expects torch.float16 \\(4, 32\\) source"):
+        proj(torch.zeros((4, 32), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="expects torch.bfloat16 \\(4, 32\\) output"):
+        proj(src, output=torch.zeros((5, 32), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="expects torch.bfloat16 \\(4, 32\\) output"):
+        proj(src, output=torch.zeros((4, 32), dtype=torch.float16))
     release_exl3_session_state(session)
 
 
@@ -615,7 +653,8 @@ def test_shared_component_dispatch_and_no_reverse_recipe_imports():
         )
     assert uses_software_fp8(torch.device("cpu")) is False
 
-    # Enforce Principle 3 layering: shared components never import from recipes/.
+    # Enforce Principle 3 layering via AST import-graph inspection: shared components
+    # never import from recipes/ and never import private _glm_pool_kernels symbols.
     root = Path(__file__).resolve().parents[2]
     for rel in (
         "hyperflare_recipes/components/exl3.py",
@@ -624,9 +663,24 @@ def test_shared_component_dispatch_and_no_reverse_recipe_imports():
         "hyperflare_recipes/components/vocabulary.py",
         "hyperflare_recipes/components/fp8_indexer.py",
     ):
-        text = (root / rel).read_text(encoding="utf-8")
-        assert "hyperflare_recipes.recipes" not in text, f"reverse import in {rel}"
-        assert "_glm_pool_kernels" not in text, f"private b12x import in {rel}"
+        tree = ast.parse((root / rel).read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("hyperflare_recipes.recipes"), (
+                        f"reverse import {alias.name!r} in {rel}"
+                    )
+                    assert "_glm_pool_kernels" not in alias.name, (
+                        f"private b12x import {alias.name!r} in {rel}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                assert not module.startswith("hyperflare_recipes.recipes"), (
+                    f"reverse import from {module!r} in {rel}"
+                )
+                assert "_glm_pool_kernels" not in module, f"private b12x import from {module!r} in {rel}"
+                for alias in node.names:
+                    assert alias.name != "_glm_pool_kernels", f"private b12x import {alias.name!r} in {rel}"
 
 
 def test_load_exl3_routed_experts_rejects_empty_ids_and_validates_all_sentinels():
@@ -678,3 +732,163 @@ def test_load_exl3_routed_experts_rejects_empty_ids_and_validates_all_sentinels(
     loader._sources = _make_sources(bad_expert1=True)
     with pytest.raises(ValueError, match="layer.experts.1.w1.mul1: expected EXL3 MUL1 sentinel"):
         loader.load_exl3_routed_experts("layer", expert_ids=(0, 1), temporary=True)
+
+
+def test_prepared_exl3_routed_experts_deferred_allocation_staleness_and_validation(monkeypatch):
+    import sys
+
+    class _FakeSession:
+        pass
+
+    import hyperflare_recipes.components.exl3 as exl3_mod
+
+    finalizers: list = []
+    monkeypatch.setattr(exl3_mod, "register_finalizer", lambda _sess, cb: finalizers.append(cb))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(multi_processor_count=82, shared_memory_per_block_optin=101_376, major=8),
+    )
+
+    small_m_runs: list[int] = []
+    fake_small_m = SimpleNamespace(
+        choose_moe_small_m_schedule=lambda **_kw: (2, 2, 1),
+        compile_moe_small_m_w1_bridge=lambda *_a, **_kw: "w1_compiled",
+        compile_moe_small_m_w2_reduce=lambda *_a, **_kw: "w2_compiled",
+        get_moe_small_m_counters=lambda dev, _scratch, min_slots: torch.zeros(
+            (max(1024, int(min_slots)),), dtype=torch.int32, device=dev
+        ),
+        run_moe_small_m=lambda **kw: (small_m_runs.append(int(kw["hidden"].shape[0])), kw["output"])[1],
+    )
+    monkeypatch.setitem(sys.modules, "b12x.moe._shared.kernels.exl3_small_m_moe", fake_small_m)
+
+    compile_calls: list[int] = []
+    warm_calls: list[str] = []
+    fake_kernel = SimpleNamespace(
+        blocks_per_sm=2,
+        tile_n=64,
+        compiled=lambda *args: warm_calls.append("gemm"),
+    )
+    fake_gemm_launch = SimpleNamespace(
+        _compile_w4a16_gemm_launch=lambda **kw: (
+            compile_calls.append(int(kw["size_m"])),
+            SimpleNamespace(kernel=fake_kernel, c_tmp=kw["c_tmp"]),
+        )[1]
+    )
+    fake_exec = SimpleNamespace(
+        pack_topk_routes_by_expert=lambda *_a, **_kw: warm_calls.append("pack")
+    )
+    fake_had = SimpleNamespace(
+        had_r_128_expert_pre=lambda *_a, **_kw: warm_calls.append("pre"),
+        had_r_128_expert_clamped_relu2_bridge=lambda *_a, **_kw: warm_calls.append("bridge"),
+        had_r_128_expert_post_reduce=lambda *_a, **_kw: warm_calls.append("post"),
+    )
+    monkeypatch.setitem(sys.modules, "b12x.moe._shared.kernels.w4a16.kernel.gemm_launch", fake_gemm_launch)
+    monkeypatch.setitem(sys.modules, "b12x.moe._shared.kernels.w4a16.kernel.execution", fake_exec)
+    monkeypatch.setitem(sys.modules, "b12x._lib.hadamard", fake_had)
+    fake_cute = SimpleNamespace(AddressSpace=SimpleNamespace(gmem="gmem"))
+    monkeypatch.setitem(sys.modules, "cutlass", SimpleNamespace(Float16="f16", cute=fake_cute))
+    monkeypatch.setitem(sys.modules, "cutlass.cute", fake_cute)
+    monkeypatch.setitem(sys.modules, "b12x._lib.utils.device", SimpleNamespace(current_cuda_stream=lambda: 0))
+    monkeypatch.setitem(sys.modules, "b12x._lib.utils.pointers", SimpleNamespace(make_ptr=lambda *_a, **_kw: 0))
+
+    session = _FakeSession()
+    ws = object()
+    weights = EXL3RoutedExpertsWeight(
+        w1_trellis=torch.zeros((4, 8, 8, 32), dtype=torch.int16),
+        w1_suh=torch.ones((4, 128), dtype=torch.float16),
+        w1_svh=torch.ones((4, 128), dtype=torch.float16),
+        w2_trellis=torch.zeros((4, 8, 8, 32), dtype=torch.int16),
+        w2_suh=torch.ones((4, 128), dtype=torch.float16),
+        w2_svh=torch.ones((4, 128), dtype=torch.float16),
+        w1_bits=2,
+        w2_bits=2,
+        num_experts=4,
+        hidden_size=128,
+        intermediate_size=128,
+    )
+
+    # Ascending batch capacities across both small-M (1, 4) and W4A16 (16) must NOT allocate
+    # pool tensors or compile W4A16 kernels inside __init__.
+    ops: list[PreparedEXL3RoutedExperts] = []
+    for tokens in (1, 4, 16):
+        h = torch.zeros((tokens, 128), dtype=torch.bfloat16)
+        ids = torch.zeros((tokens, 2), dtype=torch.int32)
+        wts = torch.ones((tokens, 2), dtype=torch.float32)
+        out = torch.zeros((tokens, 128), dtype=torch.bfloat16)
+        op = PreparedEXL3RoutedExperts(h, weights, ids, wts, out, session=session, name=f"moe_{tokens}", workspace=ws)
+        ops.append(op)
+        assert op._pool.c_tmp is None
+        assert op._pool.pre_in is None
+        assert op._pool.w2_in is None
+    assert compile_calls == []
+    assert warm_calls == []
+
+    # Finalizers allocate the shared pool once at the max watermark (tokens=16 -> tk=32) and prepare W4A16 once.
+    for cb in finalizers:
+        cb()
+    pool = ops[0]._pool
+    assert pool.c_tmp is not None and pool.pre_in is not None and pool.pre_in.numel() == 32 * 128
+    assert compile_calls == [32, 32]
+    assert warm_calls == ["pack", "pre", "bridge", "post"]
+
+    # Small-M call validates runtime shapes/dtypes and succeeds on valid inputs.
+    sm_op = ops[1]
+    assert sm_op._use_small_m is True
+    assert sm_op._views_stale() is False
+    res_sm = sm_op()
+    assert res_sm is sm_op.output and small_m_runs == [4]
+    with pytest.raises(ValueError, match="expects torch.bfloat16 \\(4, 128\\) hidden"):
+        sm_op(hidden=torch.zeros((5, 128), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="expects torch.int32 \\(4, 2\\) topk_ids"):
+        sm_op(topk_ids=torch.zeros((4, 3), dtype=torch.int32))
+    with pytest.raises(ValueError, match="expects torch.float32 \\(4, 2\\) topk_weights"):
+        sm_op(topk_weights=torch.ones((4, 2), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="expects torch.bfloat16 \\(4, 128\\) output"):
+        sm_op(output=torch.zeros((4, 128), dtype=torch.float16))
+
+    # W4A16 staleness check must catch reallocations of non-pre_in buffers (e.g. w1_out, packed_route_indices, expert_counts).
+    w4_op = ops[2]
+    assert w4_op._use_small_m is False
+    assert w4_op._views_stale() is False
+    for attr in ("w1_out", "w2_in", "packed_route_indices", "block_expert_ids", "expert_counts", "expert_offsets", "ones_w"):
+        orig = getattr(pool, attr)
+        setattr(pool, attr, torch.empty_like(orig))
+        assert w4_op._views_stale() is True, f"missed stale view for pool.{attr}"
+        w4_op._finalize()
+        assert w4_op._views_stale() is False
+
+    # W4A16 call validates runtime inputs and runs cleanly.
+    res_w4 = w4_op()
+    assert res_w4 is w4_op.output
+    with pytest.raises(ValueError, match="expects torch.bfloat16 \\(16, 128\\) hidden"):
+        w4_op(hidden=torch.zeros((17, 128), dtype=torch.bfloat16))
+    release_exl3_session_state(session)
+
+
+def test_exl3_weight_loader_direct_caller_fail_closed_guards():
+    from hyperflare_recipes.recipes.mistral5.weights import Mistral5WeightLoader, Mistral5Weights
+
+    cfg = Mistral5Config.from_hf_dict(_sample_hf_nemochonk_config())
+    manifest = SimpleNamespace(config=cfg)
+
+    with pytest.raises(ValueError, match="draft_head_quantization is not supported for Mistral 5 EXL3"):
+        Mistral5Weights.load(manifest, "cpu", draft_head_quantization="nvfp4")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="gdp_quantization is not supported for Mistral 5 EXL3"):
+        Mistral5Weights.load(manifest, "cpu", gdp_quantization="mxfp8")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="tiered_packer is not supported for Mistral 5 EXL3"):
+        Mistral5Weights.load(manifest, "cpu", tiered_packer=object())  # type: ignore[arg-type]
+
+    loader = object.__new__(Mistral5WeightLoader)
+    loader.config = cfg
+    with pytest.raises(ValueError, match="gdp_quantization is not supported for Mistral 5 EXL3"):
+        loader.load_block(0, gdp_quantization="mxfp8")
+    with pytest.raises(ValueError, match="tiered_packer is not supported for Mistral 5 EXL3"):
+        loader.load_block(0, tiered_packer=object())  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="tiered_packer is not supported for Mistral 5 EXL3"):
+        loader.load_mtp(0, tiered_packer=object())  # type: ignore[arg-type]
+
+    assert cfg.mtp is not None
+    loader.config = replace(cfg, mtp=replace(cfg.mtp, is_moe=False))
+    with pytest.raises(ValueError, match="EXL3 MTP loader requires mtp.is_moe=True"):
+        loader.load_mtp(0)

@@ -63,7 +63,7 @@ from hyperflare_recipes.components.speculation import (
 )
 from hyperflare_recipes.components.token_state import PreparedTokenState
 from hyperflare_recipes.components.vocabulary_logprobs import PreparedVocabularyParallelLogprobs
-from hyperflare_recipes.components.exl3 import release_exl3_session_state
+from hyperflare_recipes.components.exl3 import EXL3TrellisWeight, release_exl3_session_state
 from hyperflare_recipes.components.steering import gather_token_steering_scale
 from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
@@ -790,7 +790,7 @@ class _ResumeWeights:
     """Adapter exposing ``shard`` and ``head`` to shared ``PreparedResume``."""
 
     shard: TensorParallelShard
-    head: torch.Tensor
+    head: torch.Tensor | EXL3TrellisWeight
 
 
 class _Mistral5Maintenance:

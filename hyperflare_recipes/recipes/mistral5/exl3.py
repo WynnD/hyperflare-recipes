@@ -12,20 +12,6 @@ from pathlib import Path
 import struct
 from typing import Any
 
-from hyperflare_recipes.components.exl3 import (
-    EXL3_MUL1_SENTINEL,
-    EXL3EmbeddingWeight,
-    EXL3RoutedExpertsWeight,
-    EXL3TrellisWeight,
-    PreparedEXL3Embedding,
-    PreparedEXL3RoutedExperts,
-    TrellisProjection,
-    exl3_bits_from_trellis,
-    is_exl3_quantization,
-    release_exl3_session_state,
-    validate_mul1_sentinel,
-)
-
 _SAFETENSORS_DTYPE_SIZES = {
     "BOOL": 1,
     "U8": 1,
@@ -228,17 +214,6 @@ def estimate_mistral5_exl3_bytes(
 
 
 __all__ = [
-    "EXL3_MUL1_SENTINEL",
-    "EXL3EmbeddingWeight",
-    "EXL3RoutedExpertsWeight",
-    "EXL3TrellisWeight",
     "Mistral5EXL3Bytes",
-    "PreparedEXL3Embedding",
-    "PreparedEXL3RoutedExperts",
-    "TrellisProjection",
     "estimate_mistral5_exl3_bytes",
-    "exl3_bits_from_trellis",
-    "is_exl3_quantization",
-    "release_exl3_session_state",
-    "validate_mul1_sentinel",
 ]

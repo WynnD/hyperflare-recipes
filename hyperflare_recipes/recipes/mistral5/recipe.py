@@ -655,7 +655,7 @@ class Mistral5Parameters(RecipeParameters):
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         if (
             context.gpus
-            and all(gpu.capability in _AMPERE_CAPABILITIES for gpu in context.gpus)
+            and any(gpu.capability in _AMPERE_CAPABILITIES for gpu in context.gpus)
             and context.checkpoint is not None
             and not _is_exl3_checkpoint(context.checkpoint)
         ):
@@ -923,7 +923,9 @@ def usage(prepared):
 
 def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
     """Resolve HF NemoChonk EXL3 checkpoints passed via ``--checkpoint``."""
-    from .exl3 import estimate_mistral5_exl3_bytes, is_exl3_quantization
+    from hyperflare_recipes.components.exl3 import is_exl3_quantization
+
+    from .exl3 import estimate_mistral5_exl3_bytes
 
     config_path = metadata / "config.json"
     if not config_path.is_file():

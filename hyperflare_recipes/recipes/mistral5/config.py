@@ -601,8 +601,16 @@ class Mistral5Config:
         pattern = text.get("hybrid_layer_pattern")
         if not isinstance(pattern, str) or not pattern:
             raise ValueError("HF NemoChonk config requires a nonempty hybrid_layer_pattern")
-        quant_raw = raw.get("quantization_config")
-        is_exl3 = isinstance(quant_raw, Mapping) and str(quant_raw.get("quant_method", "")).lower() == "exl3"
+        if "num_hidden_layers" in text:
+            declared_layers = _require_pos_int(text, "num_hidden_layers")
+            if len(pattern) != declared_layers:
+                raise ValueError(
+                    f"hybrid_layer_pattern length {len(pattern)} disagrees with "
+                    f"num_hidden_layers={declared_layers}"
+                )
+        from hyperflare_recipes.components.exl3 import is_exl3_quantization
+
+        is_exl3 = is_exl3_quantization(raw.get("quantization_config"))
 
         ffn_type = str(text.get("ffn_type", "squared_relu"))
         if ffn_type != "squared_relu":
@@ -613,6 +621,31 @@ class Mistral5Config:
         router_bias_space = str(text.get("moe_router_bias_space", "score"))
         if router_bias_space not in ("score", "logit"):
             raise ValueError(f"Unsupported Mistral 5 MoE router_bias_space: {router_bias_space!r}")
+        renorm_strategy = text.get("moe_renorm_strategy", "NORMALIZED_SIGMOID")
+        if renorm_strategy != "NORMALIZED_SIGMOID":
+            raise ValueError(f"Unsupported Mistral 5 MoE renorm_strategy: {renorm_strategy!r}")
+        output_gate = text.get("gdp_output_gate", "mamba2")
+        if output_gate != "mamba2":
+            raise ValueError(f"Unsupported Mistral 5 GDP output_gate: {output_gate!r}")
+        decay_activation = text.get("gdp_decay_activation", "softplus")
+        if decay_activation != "softplus":
+            raise ValueError(f"Unsupported Mistral 5 GDP decay activation: {decay_activation!r}")
+        decay_lower_bound = (
+            None
+            if text.get("gdp_decay_lower_bound") is None
+            else _require_float(text, "gdp_decay_lower_bound")
+        )
+        dsa_sharing = text.get("dsa_sharing")
+        if dsa_sharing is not None:
+            raise ValueError(f"Unsupported Mistral 5 HF dsa_sharing: {dsa_sharing!r}")
+        wide_embedding = _require_bool(text, "wide_residual_wide_embedding", default=False)
+        if wide_embedding:
+            raise ValueError("Mistral 5 wide_embedding=True is not supported")
+        rope_theta = (
+            1_000_000.0
+            if text.get("rope_theta") is None
+            else _require_float(text, "rope_theta")
+        )
 
         gdp = GDPConfig(
             n_qk_heads=_require_pos_int(text, "gdp_n_qk_heads"),
@@ -620,11 +653,9 @@ class Mistral5Config:
             qk_head_dim=_require_pos_int(text, "gdp_qk_head_dim"),
             v_head_dim=_require_pos_int(text, "gdp_v_head_dim"),
             conv_kernel_size=_require_pos_int(text, "gdp_conv_kernel_size"),
-            output_gate="mamba2",
-            decay_activation="softplus",
-            decay_lower_bound=None
-            if text.get("gdp_decay_lower_bound") is None
-            else float(text["gdp_decay_lower_bound"]),
+            output_gate=output_gate,
+            decay_activation=decay_activation,
+            decay_lower_bound=decay_lower_bound,
             num_householder=_require_pos_int(text, "gdp_num_householder"),
         )
         if gdp.n_qk_heads != gdp.n_v_heads:
@@ -656,8 +687,8 @@ class Mistral5Config:
             expert_latent_rms_norm=_require_bool(text, "moe_expert_latent_rms_norm", default=True),
             shortcut_moe_pos1=_require_bool(text, "moe_shortcut_pos1", default=True),
             experts_fake_quant=None,
-            renorm_strategy="NORMALIZED_SIGMOID",
-            use_load_balancing_bias=True,
+            renorm_strategy=renorm_strategy,
+            use_load_balancing_bias=_require_bool(text, "moe_use_load_balancing_bias", default=True),
             router_bias_space=router_bias_space,
             route_every_n=1,
             first_k_dense_replace=0,
@@ -669,31 +700,48 @@ class Mistral5Config:
             )
         wide_residual = WideResidualConfig(
             num_residuals=_require_pos_int(text, "wide_residual_num_streams"),
-            wide_embedding=False,
+            wide_embedding=wide_embedding,
             write_init_scale=1.0,
             retention_init=1.0,
             max_forget=_require_float(text, "wide_residual_max_forget"),
         )
         mtp: MTPConfig | None = None
-        if text.get("mtp_num_hidden_layers"):
+        raw_mtp_layers = text.get("mtp_num_hidden_layers")
+        if raw_mtp_layers is not None:
+            mtp_n_layers = _require_nonneg_int(text, "mtp_num_hidden_layers")
+        else:
+            mtp_n_layers = 0
+        if mtp_n_layers > 0:
+            mtp_norm_strategy = str(text.get("mtp_norm_strategy", "megatron"))
+            if mtp_norm_strategy not in ("megatron", "eagle"):
+                raise ValueError(f"Unsupported Mistral 5 MTP norm_strategy: {mtp_norm_strategy!r}")
+            mtp_is_moe = _require_bool(text, "mtp_is_moe", default=True)
+            if is_exl3 and not mtp_is_moe:
+                raise ValueError("Mistral 5 EXL3 MTP requires mtp_is_moe=True")
             mtp_dsa = DSAConfig(
-                topk=int(text.get("mtp_dsa_topk", dsa.topk)),
-                n_heads=int(text.get("mtp_dsa_n_heads", dsa.n_heads)),
-                head_dim=int(text.get("mtp_dsa_head_dim", dsa.head_dim)),
+                topk=dsa.topk if text.get("mtp_dsa_topk") is None else _require_pos_int(text, "mtp_dsa_topk"),
+                n_heads=dsa.n_heads
+                if text.get("mtp_dsa_n_heads") is None
+                else _require_pos_int(text, "mtp_dsa_n_heads"),
+                head_dim=dsa.head_dim
+                if text.get("mtp_dsa_head_dim") is None
+                else _require_pos_int(text, "mtp_dsa_head_dim"),
                 rope_head_dim=0,
                 match_nope=True,
                 ssmax_scaling=False,
-                norm_eps=float(text.get("mtp_dsa_norm_eps", dsa.norm_eps)),
+                norm_eps=dsa.norm_eps
+                if text.get("mtp_dsa_norm_eps") is None
+                else _require_float(text, "mtp_dsa_norm_eps"),
                 sharing=None,
                 fp8_indexer=True,
                 fp8_kv_cache=False,
             )
             mtp = MTPConfig(
-                n_layers=_require_pos_int(text, "mtp_num_hidden_layers"),
+                n_layers=mtp_n_layers,
                 depth=_require_pos_int(text, "mtp_depth"),
                 target_activation_layers="-1",
-                norm_strategy=str(text.get("mtp_norm_strategy", "megatron")),
-                is_moe=_require_bool(text, "mtp_is_moe", default=True),
+                norm_strategy=mtp_norm_strategy,
+                is_moe=mtp_is_moe,
                 nope="nope",
                 shortcut_moe=_require_bool(text, "mtp_shortcut_moe", default=True),
                 dsa=mtp_dsa,
@@ -706,7 +754,7 @@ class Mistral5Config:
             hidden_dim=_require_pos_int(text, "intermediate_size"),
             n_heads=_require_pos_int(text, "num_attention_heads"),
             n_kv_heads=_require_pos_int(text, "num_key_value_heads"),
-            rope_theta=1_000_000.0,
+            rope_theta=rope_theta,
             norm_eps=_require_float(text, "rms_norm_eps"),
             vocab_size=_require_pos_int(text, "vocab_size"),
             tied_embeddings=tied_embeddings,

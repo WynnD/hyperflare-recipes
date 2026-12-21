@@ -730,13 +730,15 @@
 [ ] Qualify Mistral 5 (`mistral5`) on declared-but-untested topologies:
     single-host SM120 TP4 (resident) and TP2 (`--enable-offload`) for
     `nemochonk-nano`, single-host/multi-host TP8 for `nemochonk-flash`,
-    cross-node RoCE TP (`--ranks` / `ignition join`) for both variants, and
-    SM103/SM121 resident and tiered MoE offload execution. Single-host SM120
-    resident TP1/TP2 and TP1 tiered MoE offload for `nemochonk-nano`, plus
-    resident TP4 and TP1/TP2 tiered MoE offload for `nemochonk-flash` (text,
-    Pixtral vision, and depth-3 MTP) have passed core export and live
-    `flare run` serving; see `docs/models/mistral.md`. Close once each
-    remaining topology passes core export and native serving parity checks.
+    cross-node RoCE TP (`--ranks` / `ignition join`) for both variants,
+    SM103/SM121 resident and tiered MoE offload execution, and Hugging Face
+    EXL3 MUL1 checkpoints on SM80, SM89, and multimodal Pixtral vision
+    (tracked alongside #605). Single-host SM120 resident TP1/TP2 and TP1
+    tiered MoE offload for `nemochonk-nano`, plus resident TP4 and TP1/TP2
+    tiered MoE offload for `nemochonk-flash` (text, Pixtral vision, and
+    depth-3 MTP) have passed core export and live `flare run` serving; see
+    `docs/models/mistral.md`. Close once each remaining topology passes core
+    export and native serving parity checks.
 
 [ ] Qualify Mistral 5 LocalSpark MTP (`--mtp-overlay` and `--mtp-local-window`)
     across remaining topologies and public-checkpoint-only configurations:

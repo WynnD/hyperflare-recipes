@@ -20,6 +20,7 @@ mutable barrier counters and session teardown releases all GPU scratch buffers.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import math
 import numbers
@@ -45,7 +46,7 @@ _LOCK_ELEMENTS = 262_144
 
 def is_exl3_quantization(quant: object) -> bool:
     """Return whether a checkpoint ``quantization_config`` declares EXL3 weights."""
-    return isinstance(quant, dict) and str(quant.get("quant_method", "")).strip().lower() == "exl3"
+    return isinstance(quant, Mapping) and str(quant.get("quant_method", "")).strip().lower() == "exl3"
 
 
 def _normalize_exl3_bits(
@@ -507,6 +508,7 @@ class TrellisProjection:
         if source.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(f"{name}: TrellisProjection expects BF16 or FP16 source, got {source.dtype}")
 
+        self.name = name
         self.device = source.device
         self.tokens = int(source.shape[0])
         self.in_features = int(weight.in_features)
@@ -651,8 +653,20 @@ class TrellisProjection:
         del weight
         from b12x.gemm import trellis_linear
 
+        if (
+            source.ndim != 2
+            or tuple(source.shape) != (self.tokens, self.in_features)
+            or source.dtype != self.source_dtype
+            or source.device != self.device
+        ):
+            raise ValueError(
+                f"{self.name}: TrellisProjection expects {self.source_dtype} "
+                f"{(self.tokens, self.in_features)} source on {self.device}, "
+                f"got {source.dtype} {tuple(source.shape)} on {source.device}"
+            )
+
         if self._views_stale():
-            self._bind_views()
+            self._finalize()
 
         if self.output is None:
             assert self._output_layout is not None
@@ -660,6 +674,18 @@ class TrellisProjection:
             dst = torch.empty_strided(shape, stride, dtype=dtype, device=self.device) if output is None else output
         else:
             dst = self.output if output is None else output
+
+        if (
+            dst.ndim != 2
+            or tuple(dst.shape) != (self.tokens, self.out_features)
+            or dst.dtype != self.output_dtype
+            or dst.device != self.device
+        ):
+            raise ValueError(
+                f"{self.name}: TrellisProjection expects {self.output_dtype} "
+                f"{(self.tokens, self.out_features)} output on {self.device}, "
+                f"got {dst.dtype} {tuple(dst.shape)} on {dst.device}"
+            )
 
         if not source.is_contiguous():
             source = source.contiguous()
@@ -915,7 +941,6 @@ class EXL3RoutedExpertsWeight:
     intermediate_size: int
     clamp_scale: float = 16.0
     codebook: str = "mul1"
-    _is_exl3_routed_experts: bool = True
 
     @property
     def device(self) -> torch.device:
@@ -948,12 +973,24 @@ class PreparedEXL3RoutedExperts:
         workspace: ScratchArena | torch.Tensor | None = None,
         reserve_sms: int = 0,
     ) -> None:
-        del name
-        if hidden.ndim != 2 or output.shape != hidden.shape:
-            raise ValueError("PreparedEXL3RoutedExperts requires matching 2D [T, H] hidden and output tensors")
+        if hidden.ndim != 2 or output.shape != hidden.shape or hidden.shape[1] != weights.hidden_size:
+            raise ValueError(
+                f"{name}: PreparedEXL3RoutedExperts requires matching 2D [T, {weights.hidden_size}] "
+                f"hidden and output tensors, got hidden={tuple(hidden.shape)} output={tuple(output.shape)}"
+            )
         if topk_ids.ndim != 2 or topk_ids.shape[0] != hidden.shape[0] or topk_weights.shape != topk_ids.shape:
-            raise ValueError("PreparedEXL3RoutedExperts requires [T, K] topk_ids and topk_weights")
+            raise ValueError(
+                f"{name}: PreparedEXL3RoutedExperts requires [T, K] topk_ids and topk_weights matching "
+                f"T={hidden.shape[0]}, got ids={tuple(topk_ids.shape)} weights={tuple(topk_weights.shape)}"
+            )
+        if (
+            output.device != hidden.device
+            or topk_ids.device != hidden.device
+            or topk_weights.device != hidden.device
+        ):
+            raise ValueError(f"{name}: PreparedEXL3RoutedExperts inputs and output must share one device")
 
+        self.name = name
         self.device = hidden.device
         self.tokens = int(hidden.shape[0])
         self.hidden_size = int(weights.hidden_size)
@@ -962,6 +999,10 @@ class PreparedEXL3RoutedExperts:
         self.top_k = int(topk_ids.shape[1])
         self.tk = self.tokens * self.top_k
         self.clamp_scale = float(weights.clamp_scale)
+        self.hidden_dtype = hidden.dtype
+        self.output_dtype = output.dtype
+        self.topk_ids_dtype = topk_ids.dtype
+        self.topk_weights_dtype = topk_weights.dtype
         self.weights = weights
         self.hidden: torch.Tensor | None = hidden
         self.topk_ids: torch.Tensor | None = topk_ids
@@ -976,6 +1017,7 @@ class PreparedEXL3RoutedExperts:
         self._max_smem = int(props.shared_memory_per_block_optin)
 
         state = _session_state(session)
+        self._state = state
         self._pool = state.moe_pool(self.device, workspace)
         self._locks = self._pool.locks
 
@@ -1004,6 +1046,14 @@ class PreparedEXL3RoutedExperts:
         self._small_m_w1 = None
         self._small_m_w2 = None
         self._small_m_w2_sk = 1
+        self._w1_launch = None
+        self._w2_launch = None
+        self._w1_grid_x = 0
+        self._w2_grid_x = 0
+        self._dummy_i32: torch.Tensor | None = None
+        self._dummy_global: torch.Tensor | None = None
+        self._w1_b_flat: torch.Tensor | None = None
+        self._w2_b_flat: torch.Tensor | None = None
 
         if self._use_small_m:
             from b12x.moe._shared.kernels.exl3_small_m_moe import (
@@ -1034,7 +1084,6 @@ class PreparedEXL3RoutedExperts:
                 moe_block_size=self._moe_block_size,
                 small_m_c_tmp_elems=small_m_partials_elems,
             )
-            self._pool.ensure_allocated()
             self._small_m_w1 = compile_moe_small_m_w1_bridge(
                 self.hidden_size,
                 self.intermediate_size,
@@ -1054,7 +1103,6 @@ class PreparedEXL3RoutedExperts:
                 warps_k=w2_wk,
                 split_k=w2_sk,
             )
-            self._bind_views()
             register_finalizer(session, self._finalize)
             return
 
@@ -1065,7 +1113,11 @@ class PreparedEXL3RoutedExperts:
             num_experts=self.num_experts,
             moe_block_size=self._moe_block_size,
         )
-        self._pool.ensure_allocated()
+        register_finalizer(session, self._finalize)
+
+    def _prepare_w4a16(self) -> None:
+        if self._use_small_m or self._w1_launch is not None:
+            return
         assert self._pool.c_tmp is not None
 
         from b12x.moe._shared.kernels.w4a16.kernel.gemm_launch import _compile_w4a16_gemm_launch
@@ -1076,7 +1128,7 @@ class PreparedEXL3RoutedExperts:
             had_r_128_expert_pre,
         )
 
-        # Compile W1 and W2 W4A16 trellis GEMM kernels before session.freeze().
+        # Compile W1 and W2 W4A16 trellis GEMM kernels once pool capacity is finalized (before session.freeze()).
         route_slots = self._max_m_blocks * self._moe_block_size
         self._w1_launch = _compile_w4a16_gemm_launch(
             size_m=self.tk,
@@ -1096,8 +1148,8 @@ class PreparedEXL3RoutedExperts:
             c_tmp=self._pool.c_tmp,
             weight_layout="trellis_t256",
             scale_format="e4m3_k32",
-            trellis_bits=weights.w1_bits,
-            trellis_codebook=weights.codebook,
+            trellis_bits=self.weights.w1_bits,
+            trellis_codebook=self.weights.codebook,
         )
         self._w2_launch = _compile_w4a16_gemm_launch(
             size_m=self.tk,
@@ -1117,8 +1169,8 @@ class PreparedEXL3RoutedExperts:
             c_tmp=self._pool.c_tmp,
             weight_layout="trellis_t256",
             scale_format="e4m3_k32",
-            trellis_bits=weights.w2_bits,
-            trellis_codebook=weights.codebook,
+            trellis_bits=self.weights.w2_bits,
+            trellis_codebook=self.weights.codebook,
         )
 
         self._w1_grid_x = min(
@@ -1130,23 +1182,40 @@ class PreparedEXL3RoutedExperts:
             max(self._max_m_blocks * (self.hidden_size // int(self._w2_launch.kernel.tile_n)), 1),
         )
 
-        shared = state.device_shared(self.device)
+        shared = self._state.device_shared(self.device)
         self._dummy_i32 = shared["dummy_scale"]
-        self._dummy_global = state.device_global_ones(self.device, self.num_experts)
-        self._w1_b_flat = weights.w1_trellis.view(torch.int32).reshape(-1)
-        self._w2_b_flat = weights.w2_trellis.view(torch.int32).reshape(-1)
+        self._dummy_global = self._state.device_global_ones(self.device, self.num_experts)
+        self._w1_b_flat = self.weights.w1_trellis.view(torch.int32).reshape(-1)
+        self._w2_b_flat = self.weights.w2_trellis.view(torch.int32).reshape(-1)
 
-        # Pre-compile route packing and Hadamard boundary kernels before session.freeze().
-        self._bind_views()
+        # Pre-compile route packing and Hadamard boundary kernels before session.freeze(),
+        # reusing bound caller scratch tensors when present to avoid transient allocations
+        # inside CoreStorage.retained_storage().
         assert self._pre_in is not None and self._w1_out is not None and self._w2_in is not None and self._w2_out is not None
         assert self._sorted_idx is not None and self._expert_ids is not None and self._num_post is not None
         assert self._expert_offsets is not None and self._expert_counts is not None
-        dummy_ids = torch.zeros((self.tokens, self.top_k), dtype=torch.int32, device=self.device)
-        dummy_w = torch.zeros((self.tokens, self.top_k), dtype=torch.float32, device=self.device)
-        dummy_x = torch.zeros((self.tokens, self.hidden_size), dtype=hidden.dtype, device=self.device)
-        dummy_out = torch.empty((self.tokens, self.hidden_size), dtype=output.dtype, device=self.device)
+        if self.topk_ids is not None:
+            self.topk_ids.zero_()
+            warm_ids = self.topk_ids
+        else:
+            warm_ids = torch.zeros((self.tokens, self.top_k), dtype=self.topk_ids_dtype, device=self.device)
+        if self.topk_weights is not None:
+            self.topk_weights.zero_()
+            warm_w = self.topk_weights
+        else:
+            warm_w = torch.zeros((self.tokens, self.top_k), dtype=self.topk_weights_dtype, device=self.device)
+        if self.hidden is not None:
+            self.hidden.zero_()
+            warm_x = self.hidden
+        else:
+            warm_x = torch.zeros((self.tokens, self.hidden_size), dtype=self.hidden_dtype, device=self.device)
+        warm_out = (
+            self.output
+            if self.output is not None
+            else torch.empty((self.tokens, self.hidden_size), dtype=self.output_dtype, device=self.device)
+        )
         pack_topk_routes_by_expert(
-            dummy_ids.reshape(self.tk, 1),
+            warm_ids.reshape(self.tk, 1),
             self._moe_block_size,
             self.num_experts,
             packed_route_indices=self._sorted_idx,
@@ -1155,13 +1224,11 @@ class PreparedEXL3RoutedExperts:
             expert_offsets=self._expert_offsets,
             expert_counts=self._expert_counts,
         )
-        had_r_128_expert_pre(dummy_x, self._pre_in, weights.w1_suh, dummy_ids)
+        had_r_128_expert_pre(warm_x, self._pre_in, self.weights.w1_suh, warm_ids)
         had_r_128_expert_clamped_relu2_bridge(
-            self._w1_out, self._w2_in, weights.w1_svh, weights.w2_suh, dummy_ids, clamp_scale=self.clamp_scale
+            self._w1_out, self._w2_in, self.weights.w1_svh, self.weights.w2_suh, warm_ids, clamp_scale=self.clamp_scale
         )
-        had_r_128_expert_post_reduce(self._w2_out, dummy_out, weights.w2_svh, dummy_ids, dummy_w)
-
-        register_finalizer(session, self._finalize)
+        had_r_128_expert_post_reduce(self._w2_out, warm_out, self.weights.w2_svh, warm_ids, warm_w)
 
     def _bind_views(self) -> None:
         tk, h, inter = self.tk, self.hidden_size, self.intermediate_size
@@ -1198,9 +1265,47 @@ class PreparedEXL3RoutedExperts:
         self._expert_offsets = self._pool.expert_offsets[: self.num_experts + 1]
         self._expert_counts = self._pool.expert_counts[: self.num_experts]
 
+    def _views_stale(self) -> bool:
+        if self._pool.c_tmp is None:
+            return True
+        if self._use_small_m:
+            if (
+                self._w2_in is None
+                or self._pool.w2_in is None
+                or self._small_m_partials is None
+                or self._small_m_counters is None
+            ):
+                return True
+            if self._w2_in.untyped_storage().data_ptr() != self._pool.w2_in.untyped_storage().data_ptr():
+                return True
+            if self._small_m_partials.untyped_storage().data_ptr() != self._pool.c_tmp.untyped_storage().data_ptr():
+                return True
+            return False
+        if self._w1_launch is None or self._w2_launch is None:
+            return True
+        pairs = (
+            (self._pre_in, self._pool.pre_in),
+            (self._w1_out, self._pool.w1_out),
+            (self._w2_in, self._pool.w2_in),
+            (self._w2_out, self._pool.w2_out),
+            (self._ones_w, self._pool.ones_w),
+            (self._sorted_idx, self._pool.packed_route_indices),
+            (self._expert_ids, self._pool.block_expert_ids),
+            (self._num_post, self._pool.packed_route_count),
+            (self._expert_offsets, self._pool.expert_offsets),
+            (self._expert_counts, self._pool.expert_counts),
+        )
+        for view, backing in pairs:
+            if view is None or backing is None:
+                return True
+            if view.untyped_storage().data_ptr() != backing.untyped_storage().data_ptr():
+                return True
+        return False
+
     def _finalize(self) -> None:
         self._pool.ensure_allocated()
         self._bind_views()
+        self._prepare_w4a16()
 
     def functional(self, *, session: PreparationSession) -> PreparedEXL3RoutedExperts:
         del session
@@ -1217,17 +1322,6 @@ class PreparedEXL3RoutedExperts:
         *,
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        import cutlass
-        import cutlass.cute as cute
-        from b12x._lib.utils.device import current_cuda_stream
-        from b12x._lib.utils.pointers import make_ptr
-        from b12x._lib.hadamard import (
-            had_r_128_expert_clamped_relu2_bridge,
-            had_r_128_expert_post_reduce,
-            had_r_128_expert_pre,
-        )
-        from b12x.moe._shared.kernels.w4a16.kernel.execution import pack_topk_routes_by_expert
-
         x = self.hidden if hidden is None else hidden
         ids = self.topk_ids if topk_ids is None else topk_ids
         wts = self.topk_weights if topk_weights is None else topk_weights
@@ -1239,19 +1333,57 @@ class PreparedEXL3RoutedExperts:
         else:
             dst = self.output if output is None else output
 
+        if (
+            x.ndim != 2
+            or tuple(x.shape) != (self.tokens, self.hidden_size)
+            or x.dtype != self.hidden_dtype
+            or x.device != self.device
+        ):
+            raise ValueError(
+                f"{self.name}: PreparedEXL3RoutedExperts expects {self.hidden_dtype} "
+                f"{(self.tokens, self.hidden_size)} hidden on {self.device}, "
+                f"got {x.dtype} {tuple(x.shape)} on {x.device}"
+            )
+        if (
+            ids.ndim != 2
+            or tuple(ids.shape) != (self.tokens, self.top_k)
+            or ids.dtype != self.topk_ids_dtype
+            or ids.device != self.device
+        ):
+            raise ValueError(
+                f"{self.name}: PreparedEXL3RoutedExperts expects {self.topk_ids_dtype} "
+                f"{(self.tokens, self.top_k)} topk_ids on {self.device}, "
+                f"got {ids.dtype} {tuple(ids.shape)} on {ids.device}"
+            )
+        if (
+            wts.ndim != 2
+            or tuple(wts.shape) != (self.tokens, self.top_k)
+            or wts.dtype != self.topk_weights_dtype
+            or wts.device != self.device
+        ):
+            raise ValueError(
+                f"{self.name}: PreparedEXL3RoutedExperts expects {self.topk_weights_dtype} "
+                f"{(self.tokens, self.top_k)} topk_weights on {self.device}, "
+                f"got {wts.dtype} {tuple(wts.shape)} on {wts.device}"
+            )
+        if (
+            dst.ndim != 2
+            or tuple(dst.shape) != (self.tokens, self.hidden_size)
+            or dst.dtype != self.output_dtype
+            or dst.device != self.device
+        ):
+            raise ValueError(
+                f"{self.name}: PreparedEXL3RoutedExperts expects {self.output_dtype} "
+                f"{(self.tokens, self.hidden_size)} output on {self.device}, "
+                f"got {dst.dtype} {tuple(dst.shape)} on {dst.device}"
+            )
+
+        if self._views_stale():
+            self._finalize()
+
         if self._use_small_m:
             from b12x.moe._shared.kernels.exl3_small_m_moe import run_moe_small_m
 
-            if (
-                self._w2_in is None
-                or self._pool.w2_in is None
-                or self._pool.c_tmp is None
-                or self._small_m_partials is None
-                or self._w2_in.untyped_storage().data_ptr() != self._pool.w2_in.untyped_storage().data_ptr()
-                or self._small_m_partials.untyped_storage().data_ptr()
-                != self._pool.c_tmp.untyped_storage().data_ptr()
-            ):
-                self._finalize()
             assert self._w2_in is not None and self._small_m_partials is not None and self._small_m_counters is not None
             return run_moe_small_m(
                 hidden=x,
@@ -1272,14 +1404,18 @@ class PreparedEXL3RoutedExperts:
                 w2_compiled=self._small_m_w2,
             )
 
-        if (
-            self._pre_in is None
-            or self._pool.pre_in is None
-            or self._pre_in.untyped_storage().data_ptr() != self._pool.pre_in.untyped_storage().data_ptr()
-        ):
-            self._finalize()
+        import cutlass
+        import cutlass.cute as cute
+        from b12x._lib.utils.device import current_cuda_stream
+        from b12x._lib.utils.pointers import make_ptr
+        from b12x._lib.hadamard import (
+            had_r_128_expert_clamped_relu2_bridge,
+            had_r_128_expert_post_reduce,
+            had_r_128_expert_pre,
+        )
+        from b12x.moe._shared.kernels.w4a16.kernel.execution import pack_topk_routes_by_expert
 
-        assert self._pool.c_tmp is not None
+        assert self._pool.c_tmp is not None and self._w1_launch is not None and self._w2_launch is not None
         assert self._pre_in is not None and self._w1_out is not None and self._w2_in is not None and self._w2_out is not None
         assert self._sorted_idx is not None and self._expert_ids is not None and self._num_post is not None
         assert self._ones_w is not None and self._expert_offsets is not None and self._expert_counts is not None

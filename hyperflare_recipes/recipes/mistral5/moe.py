@@ -421,8 +421,10 @@ class PreparedLatentMoE:
             raise ValueError("PreparedLatentMoE sources must be 2D [tokens, dim] tensors")
         if shortcut_source.shape != ffn_source.shape or shortcut_source.dtype != torch.bfloat16:
             raise ValueError("PreparedLatentMoE requires matching BF16 shortcut and FFN sources")
+        from hyperflare_recipes.components.exl3 import EXL3RoutedExpertsWeight
+
         is_offloaded = bool(getattr(weights.experts, "_is_offloaded_layer_scales", False))
-        is_exl3_experts = bool(getattr(weights.experts, "_is_exl3_routed_experts", False))
+        is_exl3_experts = isinstance(weights.experts, EXL3RoutedExpertsWeight)
         if not is_offloaded and not is_exl3_experts and not hasattr(weights.experts, "plan"):
             raise TypeError(
                 "PreparedLatentMoE requires b12x-prepared experts (load with prepare_b12x=True), "

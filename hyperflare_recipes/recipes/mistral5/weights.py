@@ -52,6 +52,11 @@ from .mlp import UngatedMLPWeights
 if TYPE_CHECKING:
     from b12x.gemm.blockscaled import MXFP8LinearWeight
     from b12x.moe.fused_moe import PreparedExperts
+    from hyperflare_recipes.components.exl3 import (
+        EXL3EmbeddingWeight,
+        EXL3RoutedExpertsWeight,
+        EXL3TrellisWeight,
+    )
     from hyperflare_recipes.components.tiered_moe_offload import (
         OffloadedLayerScales,
         TieredExpertExtentPacker,
@@ -286,9 +291,9 @@ class WideResidualWeights:
 class GDPWeights:
     """Rank-local weights for one Gated DeltaProduct linear-attention mixer."""
 
-    wqkv_gate: MXFP8LinearWeight | torch.Tensor
+    wqkv_gate: MXFP8LinearWeight | GroupedLinearWeights | EXL3TrellisWeight | torch.Tensor
     w_decay_beta: torch.Tensor
-    wo: MXFP8LinearWeight | torch.Tensor
+    wo: MXFP8LinearWeight | EXL3TrellisWeight | torch.Tensor
     conv1d: torch.Tensor
     A_log: torch.Tensor
     dt_bias: torch.Tensor
@@ -307,7 +312,7 @@ class DSAIndexerWeights:
 
     q_input_norm_weight: torch.Tensor
     q_input_norm_bias: torch.Tensor
-    wq_b: MXFP8LinearWeight | torch.Tensor
+    wq_b: MXFP8LinearWeight | EXL3TrellisWeight | torch.Tensor
     wk_weights_proj: torch.Tensor
     k_norm_weight: torch.Tensor
     k_norm_bias: torch.Tensor
@@ -320,8 +325,8 @@ class DSAIndexerWeights:
 class SparseMQAWeights:
     """Rank-local weights for one Sparse MQA attention mixer with optional DSA indexer."""
 
-    qkv_proj: MXFP8LinearWeight | torch.Tensor
-    wo: MXFP8LinearWeight | torch.Tensor
+    qkv_proj: MXFP8LinearWeight | GroupedLinearWeights | EXL3TrellisWeight | torch.Tensor
+    wo: MXFP8LinearWeight | EXL3TrellisWeight | torch.Tensor
     indexer: DSAIndexerWeights | None
     q_size: int
     kv_size: int
@@ -358,10 +363,10 @@ class LatentMoEWeights:
     shortcut_norm: torch.Tensor | None
     gate: torch.Tensor
     router_biases: torch.Tensor | None
-    routed_expert_down_proj: MXFP8LinearWeight | torch.Tensor
+    routed_expert_down_proj: MXFP8LinearWeight | EXL3TrellisWeight | torch.Tensor
     routed_expert_norm: torch.Tensor
-    routed_expert_up_proj: MXFP8LinearWeight | torch.Tensor
-    experts: PreparedExperts | RoutedMXFP4Weights | OffloadedLayerScales
+    routed_expert_up_proj: MXFP8LinearWeight | EXL3TrellisWeight | torch.Tensor
+    experts: PreparedExperts | RoutedMXFP4Weights | EXL3RoutedExpertsWeight | OffloadedLayerScales
     shared_experts: UngatedMLPWeights
 
 
@@ -397,7 +402,7 @@ class MTPWeights:
 
     norm_e: torch.Tensor | None
     norm_h: torch.Tensor | None
-    linear: MXFP8LinearWeight | torch.Tensor
+    linear: MXFP8LinearWeight | EXL3TrellisWeight | torch.Tensor
     norm: torch.Tensor
     attention_norm: torch.Tensor
     attention: SparseMQAWeights
@@ -449,10 +454,10 @@ class Mistral5Weights:
 
     config: Mistral5Config
     shard: TensorParallelShard
-    embedding: torch.Tensor
+    embedding: EXL3EmbeddingWeight | torch.Tensor
     readout_logit: torch.Tensor
     norm: torch.Tensor
-    lm_head: torch.Tensor
+    lm_head: EXL3TrellisWeight | torch.Tensor
     blocks: tuple[BlockWeights, ...]
     mtp: MTPWeights | None
     allocated_bytes: int
@@ -484,6 +489,13 @@ class Mistral5Weights:
             )
         if gdp_quantization not in (None, "mxfp8"):
             raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
+        if getattr(manifest.config, "is_hf_exl3", False):
+            if draft_head_quantization is not None:
+                raise ValueError("draft_head_quantization is not supported for Mistral 5 EXL3 checkpoints")
+            if gdp_quantization is not None:
+                raise ValueError("gdp_quantization is not supported for Mistral 5 EXL3 checkpoints")
+            if tiered_packer is not None:
+                raise ValueError("tiered_packer is not supported for Mistral 5 EXL3 checkpoints")
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
         if draft_head_quantization is not None and not load_mtp:
             raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
@@ -1542,6 +1554,10 @@ class Mistral5WeightLoader(DirectWeightLoader):
     ) -> BlockWeights:
         """Load one complete fused decoder block (mixer + optional dense FFN or shortcut MoE)."""
         if self.config.is_hf_exl3:
+            if gdp_quantization is not None:
+                raise ValueError("gdp_quantization is not supported for Mistral 5 EXL3 checkpoints")
+            if tiered_packer is not None:
+                raise ValueError("tiered_packer is not supported for Mistral 5 EXL3 checkpoints")
             return self._load_hf_exl3_block(block_idx, expert_ids=expert_ids, temporary=temporary)
         if gdp_quantization not in (None, "mxfp8"):
             raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
@@ -1836,6 +1852,10 @@ class Mistral5WeightLoader(DirectWeightLoader):
         if not 0 <= layer_idx < mtp.n_layers:
             raise ValueError(f"MTP layer_idx {layer_idx} out of range [0, {mtp.n_layers})")
         if self.config.is_hf_exl3:
+            if tiered_packer is not None:
+                raise ValueError("tiered_packer is not supported for Mistral 5 EXL3 checkpoints")
+            if not mtp.is_moe:
+                raise ValueError("Mistral 5 EXL3 MTP loader requires mtp.is_moe=True")
             norm_e = (
                 self.load_tensor("mtp.pre_fc_norm_embedding.weight", temporary=temporary)
                 if mtp.norm_strategy == "megatron"

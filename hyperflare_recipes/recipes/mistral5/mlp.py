@@ -23,6 +23,7 @@ from .wide_residual import MXFP8Activation, allocate_mxfp8_activation
 if TYPE_CHECKING:
     from b12x.gemm.blockscaled import Weight
     from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.exl3 import EXL3TrellisWeight
     from ignition.preparation.scratch import ScratchArena
 
 
@@ -170,8 +171,8 @@ def clamped_relu2(
 class UngatedMLPWeights:
     """Rank-local weights for one Mistral 5 dense FFN or shared expert."""
 
-    w1: Weight | torch.Tensor
-    w2: Weight | torch.Tensor
+    w1: Weight | EXL3TrellisWeight | torch.Tensor
+    w2: Weight | EXL3TrellisWeight | torch.Tensor
 
 
 @dataclass(frozen=True)
