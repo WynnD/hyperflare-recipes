@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU contract tests for Mistral 5 DCP score-only merge and 2-stream pipeline teardown."""
+"""CPU contract tests for Mistral 5 DCP score-only merge, binary-search parity, and 2-stream pipeline teardown."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from hyperflare_recipes.components import side_streams
+from hyperflare_recipes.recipes.mistral5 import dcp as dcp_mod
 from hyperflare_recipes.recipes.mistral5.attention import (
     DCP_COMM_STREAM_PURPOSE,
     DSAIndexerScratch,
@@ -18,7 +19,13 @@ from hyperflare_recipes.recipes.mistral5.attention import (
     SparseMQAScratch,
 )
 from hyperflare_recipes.recipes.mistral5.config import DSAConfig
+from hyperflare_recipes.recipes.mistral5.dcp import (
+    ContextShards,
+    merge_owned_topk,
+    prepare_merge_owned_topk,
+)
 from hyperflare_recipes.recipes.mistral5.decoder import PreparedMistral5Decoder
+from hyperflare_recipes.recipes.mistral5.pool import PAGE_TOKENS
 
 
 def _mini_mqa_config() -> SimpleNamespace:
@@ -103,3 +110,334 @@ def test_dcp_pipeline_close_releases_side_stream_tasks_cpu(monkeypatch: pytest.M
     assert mixer._dcp_pipelined is False
     # Second close is idempotent.
     decoder.close()
+
+
+_EMPTY_KEY = -9223372036854775808
+_LOCAL_IDX_MASK = 0x3FFFFFFF
+
+
+def _orderable_cpu(scores: torch.Tensor) -> torch.Tensor:
+    """CPU mirror of ``dcp._orderable``: order-preserving signed int32 with ``-0.0`` canonicalized to ``0``."""
+    bits = scores.to(torch.float32).view(torch.int32)
+    ord_s = torch.where(bits < 0, bits ^ 2147483647, bits)
+    return torch.where(scores == 0.0, torch.zeros_like(ord_s), ord_s)
+
+
+def _pack_scores_ref(indices: torch.Tensor, scores: torch.Tensor, local_lens: torch.Tensor) -> torch.Tensor:
+    valid = (indices >= 0) & (indices < local_lens[:, None]) & (scores == scores)
+    return torch.where(valid, scores.to(torch.float32), torch.full_like(scores, -float("inf"), dtype=torch.float32))
+
+
+def _merge_owned_topk_bsearch_ref(
+    gathered_scores: torch.Tensor,
+    own_indices: torch.Tensor,
+    local_lens: torch.Tensor,
+    out_indices: torch.Tensor,
+    *,
+    rank: int,
+    world: int,
+    gate: int | None = None,
+) -> None:
+    """Exact CPU reference mirror of ``_merge_owned_topk_kernel``."""
+    if gate is not None and gate == 0:
+        return
+    rows, topk = int(out_indices.shape[0]), int(out_indices.shape[1])
+    iters = topk.bit_length()
+    cols = torch.arange(topk, dtype=torch.int32)
+    for row in range(rows):
+        local_len = int(local_lens[row].item())
+        own_idx = own_indices[row].to(torch.int32)
+        s_own = gathered_scores[row, rank * topk : (rank + 1) * topk].to(torch.float32)
+        own_valid = (own_idx >= 0) & (own_idx < local_len) & (s_own > -float("inf")) & (s_own == s_own)
+        own_enc = torch.where(own_valid, _LOCAL_IDX_MASK - own_idx, torch.zeros_like(own_idx)).to(torch.int64)
+        own_key = torch.where(
+            own_valid,
+            (_orderable_cpu(s_own).to(torch.int64) << 32) | own_enc,
+            torch.full((topk,), _EMPTY_KEY, dtype=torch.int64),
+        )
+        k_own, _ = torch.sort(own_key, descending=True)
+        ord_own_sorted = (k_own >> 32).to(torch.int32)
+        idx_own_sorted = (_LOCAL_IDX_MASK - (k_own & _LOCAL_IDX_MASK)).to(torch.int32)
+        num_own_valid = int((k_own != _EMPTY_KEY).sum().item())
+
+        lo = 0
+        hi = num_own_valid
+        for _ in range(iters):
+            if lo < hi:
+                mid = (lo + hi + 1) >> 1
+                pivot = int(ord_own_sorted[mid - 1].item())
+                global_rank = mid
+                for p in range(world):
+                    if p != rank:
+                        s_p = gathered_scores[row, p * topk : (p + 1) * topk].to(torch.float32)
+                        v_p = (s_p > -float("inf")) & (s_p == s_p)
+                        thresh = pivot - int(p < rank)
+                        global_rank += int((v_p & (_orderable_cpu(s_p) > thresh)).sum().item())
+                if global_rank <= topk:
+                    lo = mid
+                else:
+                    hi = mid - 1
+
+        out_indices[row] = torch.where(cols < lo, idx_own_sorted, torch.full_like(idx_own_sorted, -1))
+
+
+def _merge_owned_topk_oracle(
+    gathered_scores: torch.Tensor,
+    own_indices_per_rank: list[torch.Tensor],
+    local_lens_per_rank: list[torch.Tensor],
+    *,
+    world: int,
+    topk: int,
+) -> list[list[list[int]]]:
+    """Full global-sort oracle under deterministic total order ``(score, -rank, -local_idx)``."""
+    rows = int(gathered_scores.shape[0])
+    expected = [[[] for _ in range(rows)] for _ in range(world)]
+    for row in range(rows):
+        cands: list[tuple[float, int, int, int, int]] = []
+        for r in range(world):
+            ll = int(local_lens_per_rank[r][row].item())
+            idxs = own_indices_per_rank[r][row].tolist()
+            scrs = gathered_scores[row, r * topk : (r + 1) * topk].tolist()
+            for li, sc in zip(idxs, scrs):
+                if 0 <= li < ll and sc == sc and sc > -float("inf"):
+                    # Canonicalize -0.0 to +0.0 to match IEEE numerical comparison.
+                    sc_norm = 0.0 if sc == 0.0 else sc
+                    cands.append((sc_norm, -r, -li, r, li))
+        cands.sort(reverse=True)
+        for _sc, _nr, _nli, r, li in cands[:topk]:
+            expected[r][row].append(li)
+    return expected
+
+
+@pytest.mark.parametrize("world", [2, 4, 8])
+@pytest.mark.parametrize("topk", [8, 64, 2048])
+def test_dcp_binary_search_merge_exact_cpu(world: int, topk: int) -> None:
+    """Binary-search merge matches the full global-sort oracle bit-for-bit across all tie and boundary cases."""
+    gen = torch.Generator(device="cpu").manual_seed(9001 + world * 100 + topk)
+    flt_max = float(torch.finfo(torch.float32).max)
+    subnormal = float(torch.tensor(1, dtype=torch.int32).view(torch.float32).item())
+
+    # Construct deterministic stress rows exercising every boundary and tie regime:
+    # 0: local_len == 0 on all ranks except rank 0 (tests num_own_valid == 0)
+    # 1: total valid < topk (partial ranks, all valid elements kept)
+    # 2: total valid == topk (exact boundary)
+    # 3: total valid == topk + 1 (single eviction)
+    # 4: all ranks full with identical score +0.0 (rank 0 takes all topk -> lo == topk; peers get 0 -> lo == 0)
+    # 5: all ranks full with -0.0 / +0.0 mix (tests -0.0 == +0.0 canonicalization and rank/idx tie-breaks)
+    # 6: heavy intra-rank and cross-rank ties across small integer scores
+    # 7: extreme floats: -FLT_MAX, +FLT_MAX, +inf, +/-subnormals, -inf, NaN, out-of-range poisoned indices
+    # 8: rank (world - 1) outscores all peers on topk - 1 entries and loses the last (lo == topk - 1 boundary)
+    # 9: random mixed negative and positive scores, all ranks full
+    # 10: -FLT_MAX pivot vs peer -inf / NaN slots (proves pivot - 1 never counts invalid peer entries)
+    num_rows = 11
+    own_indices_per_rank = [torch.full((num_rows, topk), -1, dtype=torch.int32) for _ in range(world)]
+    raw_scores_per_rank = [torch.full((num_rows, topk), -float("inf"), dtype=torch.float32) for _ in range(world)]
+    local_lens_per_rank = [torch.zeros((num_rows,), dtype=torch.int32) for _ in range(world)]
+
+    def fill_row(row: int, r: int, ll: int, idxs: list[int], scrs: list[float]) -> None:
+        local_lens_per_rank[r][row] = ll
+        n = len(idxs)
+        if n > 0:
+            own_indices_per_rank[r][row, :n] = torch.tensor(idxs, dtype=torch.int32)
+            raw_scores_per_rank[r][row, :n] = torch.tensor(scrs, dtype=torch.float32)
+
+    # Row 0: only rank 0 has 1 valid token; all peers have local_len == 0.
+    fill_row(0, 0, 1, [0], [3.5])
+    for r in range(1, world):
+        # Poison rank r with out-of-range index and huge score to verify guard.
+        own_indices_per_rank[r][0, 0] = 0
+        raw_scores_per_rank[r][0, 0] = 1e20
+
+    # Rows 1, 2, 3: global lengths max(1, topk // 2), topk, topk + 1.
+    for row, glen in [(1, max(1, topk // 2)), (2, topk), (3, topk + 1)]:
+        for r in range(world):
+            ll = glen // world + int(glen % world > r)
+            n = min(ll, topk)
+            perm = torch.randperm(ll, generator=gen)[:n].tolist() if n > 0 else []
+            scrs = (torch.randn(n, generator=gen) * 5.0).tolist() if n > 0 else []
+            fill_row(row, r, ll, perm, scrs)
+
+    # Row 4: every rank has topk valid tokens all with score +0.0.
+    for r in range(world):
+        perm = torch.randperm(topk, generator=gen).tolist()
+        fill_row(4, r, topk, perm, [0.0] * topk)
+
+    # Row 5: every rank has topk valid tokens alternating -0.0 and +0.0.
+    for r in range(world):
+        perm = torch.randperm(topk, generator=gen).tolist()
+        scrs = [-0.0 if (i + r) % 2 == 0 else 0.0 for i in range(topk)]
+        fill_row(5, r, topk, perm, scrs)
+
+    # Row 6: heavy ties in {-2.0, -1.0, 0.0, 1.0, 2.0} across all ranks.
+    for r in range(world):
+        ll = topk + 3
+        perm = torch.randperm(ll, generator=gen)[:topk].tolist()
+        scrs = torch.randint(-2, 3, (topk,), generator=gen).to(torch.float32).tolist()
+        fill_row(6, r, ll, perm, scrs)
+
+    # Row 7: extreme values including -FLT_MAX, +FLT_MAX, +inf, +/-subnormal, -inf, NaN, out-of-range.
+    specials = [-flt_max, -subnormal, -0.0, 0.0, subnormal, flt_max, float("inf"), -float("inf"), float("nan")]
+    for r in range(world):
+        ll = max(topk - 1, 1)
+        idxs = list(range(min(ll, topk)))
+        scrs = [specials[(i + r) % len(specials)] for i in range(len(idxs))]
+        fill_row(7, r, ll, idxs, scrs)
+        if len(idxs) < topk:
+            own_indices_per_rank[r][7, len(idxs)] = ll + 10
+            raw_scores_per_rank[r][7, len(idxs)] = float("inf")
+
+    # Row 8: rank (world - 1) takes exactly topk - 1 entries, rank 0 takes 1 entry (tests topk - 1 boundary).
+    for r in range(world):
+        perm = list(range(topk))
+        if r == world - 1:
+            scrs = [100.0] * (topk - 1) + [-50.0]
+        elif r == 0:
+            scrs = [200.0] + [-100.0] * (topk - 1)
+        else:
+            scrs = [-200.0] * topk
+        fill_row(8, r, topk, perm, scrs)
+
+    # Row 9: all negative and positive random scores, full ranks.
+    for r in range(world):
+        ll = topk * 2
+        perm = torch.randperm(ll, generator=gen)[:topk].tolist()
+        scrs = (-torch.rand(topk, generator=gen) * 100.0 - 0.01 if r % 2 == 0 else torch.randn(topk, generator=gen)).tolist()
+        fill_row(9, r, ll, perm, scrs)
+
+    # Row 10: rank (world - 1) has -FLT_MAX entries while lower ranks have -inf and NaN only.
+    for r in range(world):
+        if r == world - 1:
+            fill_row(10, r, topk, list(range(topk)), [-flt_max] * topk)
+        else:
+            scrs = [-float("inf") if i % 2 == 0 else float("nan") for i in range(topk)]
+            fill_row(10, r, topk, list(range(topk)), scrs)
+
+    packed = [_pack_scores_ref(own_indices_per_rank[r], raw_scores_per_rank[r], local_lens_per_rank[r]) for r in range(world)]
+    gathered = torch.cat(packed, dim=1).contiguous()
+    expected = _merge_owned_topk_oracle(
+        gathered, own_indices_per_rank, local_lens_per_rank, world=world, topk=topk
+    )
+
+    total_owned = [0] * num_rows
+    for r in range(world):
+        out = torch.full((num_rows, topk), -99, dtype=torch.int32)
+        _merge_owned_topk_bsearch_ref(
+            gathered, own_indices_per_rank[r], local_lens_per_rank[r], out, rank=r, world=world, gate=1
+        )
+        for row in range(num_rows):
+            vals = out[row].tolist()
+            got = [x for x in vals if x >= 0]
+            pad = vals[len(got) :]
+            assert all(x == -1 for x in pad), f"world={world} topk={topk} rank={r} row={row} non--1 padding"
+            assert got == expected[r][row], (
+                f"world={world} topk={topk} rank={r} row={row} mismatch: got {got[:8]} (len={len(got)}) "
+                f"vs expected {expected[r][row][:8]} (len={len(expected[r][row])})"
+            )
+            total_owned[row] += len(got)
+
+    # Row 4: rank 0 must own all topk, all peers 0.
+    assert len(expected[0][4]) == topk and all(len(expected[r][4]) == 0 for r in range(1, world))
+    # Row 8: rank (world - 1) owns topk - 1 and rank 0 owns 1.
+    assert len(expected[world - 1][8]) == topk - 1 and len(expected[0][8]) == 1
+    # Row 10: rank (world - 1) owns all topk despite peers holding -inf / NaN on lower ranks.
+    assert len(expected[world - 1][10]) == topk and all(len(expected[r][10]) == 0 for r in range(world - 1))
+    for row in range(num_rows):
+        expected_total = sum(len(expected[r][row]) for r in range(world))
+        assert total_owned[row] == expected_total <= topk
+
+    # Gate=0 leaves output untouched.
+    sentinel = torch.full((num_rows, topk), 77, dtype=torch.int32)
+    _merge_owned_topk_bsearch_ref(
+        gathered, own_indices_per_rank[0], local_lens_per_rank[0], sentinel, rank=0, world=world, gate=0
+    )
+    assert torch.all(sentinel == 77)
+
+
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_dcp_context_shards_and_merge_validation_accepts_supported_worlds_cpu(
+    world: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ContextShards, prepare_merge_owned_topk, and merge_owned_topk accept world sizes 2, 4, and 8."""
+    tables = torch.tensor([[3, 7, 11, 15]], dtype=torch.int32)
+    positions = torch.tensor([-1, 0, 1, 7, 8, 63, 64, 511, 512, 513], dtype=torch.int64)
+    all_slots = []
+    for r in range(world):
+        shards = ContextShards.on(r, world, "cpu")
+        assert shards.page_tokens == PAGE_TOKENS * world
+        slots = shards.token_slots(positions, tables)
+        all_slots.append(slots.tolist())
+        lengths = torch.where(positions >= 0, positions + 1, 0).to(torch.int32)
+        local_lens = shards.local_tokens(lengths).tolist()
+        for pos, ll in zip(positions.tolist(), local_lens):
+            expected_ll = 0 if pos < 0 else sum(1 for t in range(pos + 1) if t % world == r)
+            assert ll == expected_ll
+
+    for i, pos in enumerate(positions.tolist()):
+        owners = [r for r in range(world) if all_slots[r][i] >= 0]
+        if pos < 0:
+            assert owners == []
+        else:
+            assert owners == [pos % world]
+
+    launched: list[dict] = []
+    prepared: list[dict] = []
+    monkeypatch.setattr(dcp_mod, "_launch", lambda _k, _g, _a, **meta: launched.append(meta))
+    monkeypatch.setattr(
+        dcp_mod,
+        "prepare_triton",
+        lambda _k, _a, _g, **meta: (prepared.append(meta), SimpleNamespace(compiled=object()))[1],
+    )
+
+    topk = 2048
+    rows = 4
+    gathered = torch.empty((rows, world * topk), dtype=torch.float32)
+    own_idx = torch.empty((rows, topk), dtype=torch.int32)
+    local_lens = torch.zeros((rows,), dtype=torch.int32)
+    out_idx = torch.empty((rows, topk), dtype=torch.int32)
+    shards = ContextShards.on(world - 1, world, "cpu")
+
+    compiled, opts = prepare_merge_owned_topk(gathered, own_idx, local_lens, out_idx, shards)
+    assert compiled is not None
+    assert opts == {"WORLD": world, "TOPK": topk, "ITERS": 12, "HAS_GATE": False, "num_warps": 8}
+    assert prepared == [opts]
+
+    merge_owned_topk(gathered, own_idx, local_lens, out_idx, shards)
+    assert launched == [opts]
+
+    cfg = _mini_mqa_config()
+    idx_scratch = DSAIndexerScratch.allocate(512, cfg.dim, cfg.dsa, "cpu", context_world=world)
+    assert idx_scratch.gathered_scores is not None
+    assert idx_scratch.gathered_scores.shape == (2, 256, world * cfg.dsa.topk)
+
+
+@pytest.mark.parametrize("bad_world", [1, 3, 5, 16])
+def test_dcp_merge_rejects_unsupported_world_cpu(bad_world: int) -> None:
+    """prepare_merge_owned_topk and merge_owned_topk reject unsupported world sizes with ValueError."""
+    topk = 64
+    rows = 2
+    gathered = torch.empty((rows, bad_world * topk), dtype=torch.float32)
+    own_idx = torch.empty((rows, topk), dtype=torch.int32)
+    local_lens = torch.zeros((rows,), dtype=torch.int32)
+    out_idx = torch.empty((rows, topk), dtype=torch.int32)
+    shards = ContextShards(rank=0, world=1) if bad_world == 1 else ContextShards.on(0, bad_world, "cpu")
+
+    with pytest.raises(ValueError, match="world sizes 2, 4, and 8"):
+        prepare_merge_owned_topk(gathered, own_idx, local_lens, out_idx, shards)
+    with pytest.raises(ValueError, match="world sizes 2, 4, and 8"):
+        merge_owned_topk(gathered, own_idx, local_lens, out_idx, shards)
+
+
+@pytest.mark.parametrize("bad_topk", [0, 3, 1000, 3000])
+def test_dcp_merge_rejects_non_power_of_two_topk_cpu(bad_topk: int) -> None:
+    """prepare_merge_owned_topk and merge_owned_topk reject non-power-of-two topk widths."""
+    rows = 2
+    shards = ContextShards.on(0, 2, "cpu")
+    gathered = torch.empty((rows, 2 * max(bad_topk, 1)), dtype=torch.float32)
+    own_idx = torch.empty((rows, bad_topk), dtype=torch.int32)
+    local_lens = torch.zeros((rows,), dtype=torch.int32)
+    out_idx = torch.empty((rows, bad_topk), dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="power-of-two topk"):
+        prepare_merge_owned_topk(gathered, own_idx, local_lens, out_idx, shards)
+    with pytest.raises(ValueError, match="power-of-two topk"):
+        merge_owned_topk(gathered, own_idx, local_lens, out_idx, shards)

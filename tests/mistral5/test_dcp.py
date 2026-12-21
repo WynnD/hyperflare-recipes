@@ -157,7 +157,7 @@ def _mini_config() -> Mistral5Config:
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
 )
-@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("world", [2, 4, 8])
 def test_context_shards_mapping(world: int):
     device = torch.device("cuda:0")
     tables = torch.tensor([[10, 20, 30, 40]], dtype=torch.int32, device=device)
@@ -191,12 +191,12 @@ def test_context_shards_mapping(world: int):
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
 )
-@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("world", [2, 4, 8])
 def test_pack_and_merge_owned_topk_exact(world: int) -> None:
-    """Score-only pack + bitonic merge agrees across all ranks on exact global top-2048 and honors merge gate."""
+    """Score-only pack and binary-search merge agree across all ranks on exact global top-2048 and honor merge gate."""
     device = torch.device("cuda", 0)
     topk = 2048
-    rows = 6
+    rows = 7
     gen = torch.Generator(device="cpu").manual_seed(1234 + world)
 
     # Row 0: global_len=1 (only rank 0 has local_len=1; others have local_len=0!)
@@ -205,12 +205,16 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
     # Row 3: global_len=2500 (> topk, mixed positive/negative scores)
     # Row 4: global_len=5000 (exact ties across ranks & within rank!)
     # Row 5: global_len=5000 with negative scores and out-of-range/NaN garbage
-    global_lens = [1, 128, 2048, 2500, 5000, 5000]
+    # Row 6: all ranks full (local_len=topk) with -0.0/+0.0/extreme-float ties and -inf slots
+    global_lens = [1, 128, 2048, 2500, 5000, 5000, world * topk]
 
     local_indices_per_rank = []
     local_scores_per_rank = []
     local_lens_per_rank = []
     packed_per_rank = []
+    flt_max = float(torch.finfo(torch.float32).max)
+    subnormal = float(torch.tensor(1, dtype=torch.int32).view(torch.float32).item())
+    extreme_vals = [-flt_max, -subnormal, -0.0, 0.0, subnormal, flt_max, -float("inf")]
 
     for r in range(world):
         idx_r = torch.full((rows, topk), -1, dtype=torch.int32)
@@ -228,6 +232,10 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
                     scr_r[row, :n] = torch.randint(-3, 4, (n,), generator=gen).to(torch.float32)
                 elif row == 5:
                     scr_r[row, :n] = -torch.rand(n, generator=gen) * 100.0 - 0.1
+                elif row == 6:
+                    scr_r[row, :n] = torch.tensor(
+                        [extreme_vals[(i + r) % len(extreme_vals)] for i in range(n)], dtype=torch.float32
+                    )
                 else:
                     scr_r[row, :n] = torch.randn(n, generator=gen) * 10.0
             # Poison unused slots with out-of-range indices and huge/NaN scores to verify guards
@@ -249,8 +257,9 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
 
     gathered = torch.cat(packed_per_rank, dim=1).contiguous()
 
-    # Exact Python reference under deterministic total order (score, 3 - rank, -local_idx)
+    # Exact Python reference under deterministic total order (score, -rank, -local_idx)
     ref_owned = [[[] for _ in range(rows)] for _ in range(world)]
+    expected_total_per_row = [0] * rows
     for row, glen in enumerate(global_lens):
         all_cands = []
         for r in range(world):
@@ -258,10 +267,12 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
             idxs = local_indices_per_rank[r][row].cpu().tolist()
             scrs = local_scores_per_rank[r][row].cpu().tolist()
             for li, sc in zip(idxs, scrs):
-                if 0 <= li < ll and sc == sc:
-                    all_cands.append((sc, 3 - r, -li, r, li))
+                if 0 <= li < ll and sc == sc and sc > -float("inf"):
+                    sc_norm = 0.0 if sc == 0.0 else sc
+                    all_cands.append((sc_norm, -r, -li, r, li))
         all_cands.sort(reverse=True)
-        for _sc, _rt, _nli, r, li in all_cands[:topk]:
+        expected_total_per_row[row] = min(topk, len(all_cands))
+        for _sc, _nr, _nli, r, li in all_cands[:topk]:
             ref_owned[r][row].append(li)
 
     total_owned_per_row = [0] * rows
@@ -274,17 +285,17 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
             got = [x for x in out_cpu[row].tolist() if x >= 0]
             pad = out_cpu[row].tolist()[len(got):]
             assert all(x == -1 for x in pad), f"rank={r} row={row} non--1 padding"
-            assert sorted(got) == sorted(ref_owned[r][row]), (
+            assert got == ref_owned[r][row], (
                 f"rank={r} row={row} mismatch: got {len(got)} vs ref {len(ref_owned[r][row])}"
             )
             total_owned_per_row[row] += len(got)
 
-    for row, glen in enumerate(global_lens):
-        assert total_owned_per_row[row] == min(topk, glen)
+    for row in range(rows):
+        assert total_owned_per_row[row] == expected_total_per_row[row]
 
     # Verify merge_gate bypasses pack + merge when max(pos) < topk, and activates when any pos >= topk
     gate = torch.full((1,), -1, dtype=torch.int32, device=device)
-    short_pos = torch.tensor([0, 10, 500, 2047, -1, 1024], dtype=torch.int64, device=device)
+    short_pos = torch.tensor([0, 10, 500, 2047, -1, 1024, 100], dtype=torch.int64, device=device)
     compute_merge_gate(short_pos, gate, topk=topk)
     assert int(gate.item()) == 0
 
@@ -298,7 +309,7 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
     )
     assert torch.all(sentinel_out == 42)
 
-    long_pos = torch.tensor([0, 10, 2048, 100, -1, 50], dtype=torch.int64, device=device)
+    long_pos = torch.tensor([0, 10, 2048, 100, -1, 50, 0], dtype=torch.int64, device=device)
     compute_merge_gate(long_pos, gate, topk=topk)
     assert int(gate.item()) == 1
 
