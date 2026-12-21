@@ -44,6 +44,13 @@ from b12x.moe import fused_moe
 from b12x.preparation import PreparationSession, compile_only_launches
 
 from hyperflare_recipes.components.collectives import PreparedAllGather
+from hyperflare_recipes.components.exl3 import (
+    EXL3RoutedExpertsWeight,
+    EXL3TrellisWeight,
+    PreparedEXL3RoutedExperts,
+    TrellisProjection,
+)
+from hyperflare_recipes.components.fp8_indexer import f32_to_e4m3fn_u8, uses_software_fp8
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
@@ -314,6 +321,7 @@ def _dsa_q_quant_scale_kernel(
     WEIGHTS_SCALE: tl.constexpr,
     AMAX_FLOOR: tl.constexpr,
     FP8_MAX: tl.constexpr,
+    SOFTWARE_FP8: tl.constexpr = False,
 ):
     """Quantize DSA Q heads to FP8 E4M3FN with upward power-of-two scale and fold scale into weights."""
     pid = tl.program_id(0).to(tl.int64)
@@ -326,8 +334,11 @@ def _dsa_q_quant_scale_kernel(
     bits = raw_scale.to(tl.int32, bitcast=True)
     scale = ((bits + 0x007FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
     inv_scale = tl.where(scale > 0.0, 1.0 / scale, 0.0)
-    q_q = tl.clamp(q * inv_scale, -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
-    tl.store(q_fp8_ptr + pid * INDEX_DIM + d, q_q)
+    clamped = tl.clamp(q * inv_scale, -FP8_MAX, FP8_MAX)
+    if SOFTWARE_FP8:
+        tl.store(q_fp8_ptr + pid * INDEX_DIM + d, f32_to_e4m3fn_u8(clamped))
+    else:
+        tl.store(q_fp8_ptr + pid * INDEX_DIM + d, clamped.to(tl.float8e4nv))
     w = tl.load(kw_ptr + row * kw_stride + INDEX_DIM + head).to(tl.float32)
     tl.store(query_weights_ptr + pid, w * WEIGHTS_SCALE * scale)
 
@@ -347,6 +358,7 @@ def _dsa_k_norm_quant_write_kernel(
     NORM_EPS: tl.constexpr,
     AMAX_FLOOR: tl.constexpr,
     FP8_MAX: tl.constexpr,
+    SOFTWARE_FP8: tl.constexpr = False,
 ):
     """Apply k_norm LayerNorm, quantize to FP8 with power-of-two FP32 scale, and write planar index page."""
     row = tl.program_id(0).to(tl.int64)
@@ -368,14 +380,17 @@ def _dsa_k_norm_quant_write_kernel(
     bits = raw_scale.to(tl.int32, bitcast=True)
     scale = ((bits + 0x007FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
     inv_scale = tl.where(scale > 0.0, 1.0 / scale, 0.0)
-    k_fp8 = tl.clamp(k_norm * inv_scale, -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+    clamped = tl.clamp(k_norm * inv_scale, -FP8_MAX, FP8_MAX)
 
     page = slot // PAGE_SIZE
     offset = slot % PAGE_SIZE
     page_bytes: tl.constexpr = PAGE_SIZE * (INDEX_DIM + 4)
     page_f32_words: tl.constexpr = page_bytes // 4
     scale_word_offset: tl.constexpr = (PAGE_SIZE * INDEX_DIM) // 4
-    tl.store(index_k_fp8_ptr + page * page_bytes + offset * INDEX_DIM + d, k_fp8)
+    if SOFTWARE_FP8:
+        tl.store(index_k_fp8_ptr + page * page_bytes + offset * INDEX_DIM + d, f32_to_e4m3fn_u8(clamped))
+    else:
+        tl.store(index_k_fp8_ptr + page * page_bytes + offset * INDEX_DIM + d, clamped.to(tl.float8e4nv))
     tl.store(index_k_f32_ptr + page * page_f32_words + scale_word_offset + offset, scale)
 
 
@@ -969,6 +984,8 @@ def _ensure_clamped_relu2_experts(
     """Ensure routed experts are prepared with Mistral 5's clamped_relu2 activation."""
     if bool(getattr(experts, "_is_offloaded_layer_scales", False)):
         return experts
+    if isinstance(experts, EXL3RoutedExpertsWeight):
+        return experts
     clamp_scale = float(config.squared_relu_tanh_clamp_scale)
     if isinstance(experts, RoutedMXFP4Weights):
         count, local, half_latent = (int(d) for d in experts.w1_weight.shape)
@@ -1251,6 +1268,7 @@ class _MTPCacheWriteLane:
             **self._rms_dim_opts,
         ).compiled
 
+        self._software_fp8 = uses_software_fp8(pool.device)
         if self.is_local:
             assert isinstance(pool, LocalMTPPool)
             assert self.local_state_rows is not None and self.local_positions is not None
@@ -1311,6 +1329,7 @@ class _MTPCacheWriteLane:
                 NORM_EPS=dsa_cfg.norm_eps,
                 AMAX_FLOOR=MTP_DSA_AMAX_FLOOR,
                 FP8_MAX=_FP8_E4M3_MAX,
+                SOFTWARE_FP8=self._software_fp8,
                 num_warps=4,
             )
             self._dsa_k_prog = prepare_triton(
@@ -1320,7 +1339,7 @@ class _MTPCacheWriteLane:
                     weights.attention.indexer.k_norm_weight,
                     weights.attention.indexer.k_norm_bias,
                     self.slot_mapping,
-                    self._index_k_fp8,
+                    self._index_k_fp8.view(torch.uint8) if self._software_fp8 else self._index_k_fp8,
                     self._index_k_f32,
                     self.kw_idx.stride(0),
                     total_slots,
@@ -1480,7 +1499,7 @@ class _MTPCacheWriteLane:
                 self.weights.attention.indexer.k_norm_weight,
                 self.weights.attention.indexer.k_norm_bias,
                 self.slot_mapping,
-                self._index_k_fp8,
+                self._index_k_fp8.view(torch.uint8) if self._software_fp8 else self._index_k_fp8,
                 self._index_k_f32,
                 self.kw_idx.stride(0),
                 total_slots,
@@ -1504,6 +1523,9 @@ def _lm_head_device(lm_head: object) -> torch.device:
     """Return device for a BF16 tensor or packed b12x vocabulary head."""
     if isinstance(lm_head, torch.Tensor):
         return lm_head.device
+    dev = getattr(lm_head, "device", None)
+    if isinstance(dev, torch.device):
+        return dev
     values = getattr(lm_head, "values", None)
     if isinstance(values, torch.Tensor):
         return values.device
@@ -1814,17 +1836,29 @@ class _MTPLane(_MTPCacheWriteLane):
             if is_offloaded_experts
             else {}
         )
-        self.routed_experts = PreparedRoutedExperts(
-            self.latent_in,
-            prepared_experts,
-            self.topk_ids,
-            self.topk_weights,
-            self.local_routed_latent,
-            session=session,
-            name=f"{name}.routed_experts",
-            workspace=workspace,
-            **tiered_kwargs,
-        )
+        if isinstance(prepared_experts, EXL3RoutedExpertsWeight):
+            self.routed_experts = PreparedEXL3RoutedExperts(
+                self.latent_in,
+                prepared_experts,
+                self.topk_ids,
+                self.topk_weights,
+                self.local_routed_latent,
+                session=session,
+                name=f"{name}.routed_experts",
+                workspace=workspace,
+            )
+        else:
+            self.routed_experts = PreparedRoutedExperts(
+                self.latent_in,
+                prepared_experts,
+                self.topk_ids,
+                self.topk_weights,
+                self.local_routed_latent,
+                session=session,
+                name=f"{name}.routed_experts",
+                workspace=workspace,
+                **tiered_kwargs,
+            )
         self._is_tiered_experts = bool(getattr(self.routed_experts, "_is_tiered_routed_experts", False))
         self.tiered_prefill_acc = (
             torch.zeros((rows, moe_cfg.expert_latent_dim), dtype=torch.float32, device=device)
@@ -1861,7 +1895,16 @@ class _MTPLane(_MTPCacheWriteLane):
             local_vocab = _lm_head_out_features(lm_head)
             logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
             self.logits = torch.zeros((rows, local_vocab), dtype=logits_dtype, device=device)
-            if isinstance(lm_head, torch.Tensor):
+            if isinstance(lm_head, EXL3TrellisWeight):
+                self.lm_head_proj = TrellisProjection(
+                    self.output_hidden,
+                    lm_head,
+                    self.logits,
+                    session=session,
+                    name=f"{name}.lm_head",
+                    workspace=workspace,
+                )
+            elif isinstance(lm_head, torch.Tensor):
                 self.lm_head_proj: UnquantizedProjection | QuantizedProjection | WidenedQuantizedProjection | None = (
                     UnquantizedProjection(
                         self.output_hidden,
@@ -2134,6 +2177,7 @@ class _MTPLane(_MTPCacheWriteLane):
             **self._res_add2_rms_opts,
         ).compiled
 
+        self._software_fp8 = uses_software_fp8(device)
         if not self.is_local:
             assert weights.attention.indexer is not None
             assert self.q_idx_in is not None and self.q_contig is not None
@@ -2170,6 +2214,7 @@ class _MTPLane(_MTPCacheWriteLane):
                 WEIGHTS_SCALE=dsa_cfg.weights_scale,
                 AMAX_FLOOR=MTP_DSA_AMAX_FLOOR,
                 FP8_MAX=_FP8_E4M3_MAX,
+                SOFTWARE_FP8=self._software_fp8,
                 num_warps=4,
             )
             self._dsa_q_prog = prepare_triton(
@@ -2177,7 +2222,7 @@ class _MTPLane(_MTPCacheWriteLane):
                 (
                     self.q_idx,
                     self.kw_idx,
-                    self.q_idx_fp8,
+                    self.q_idx_fp8.view(torch.uint8) if self._software_fp8 else self.q_idx_fp8,
                     self.query_weights,
                     self.q_idx.stride(0),
                     self.kw_idx.stride(0),
@@ -2452,7 +2497,7 @@ class _MTPLane(_MTPCacheWriteLane):
                         self.weights.attention.indexer.k_norm_weight,
                         self.weights.attention.indexer.k_norm_bias,
                         self.slot_mapping,
-                        self._index_k_fp8,
+                        self._index_k_fp8.view(torch.uint8) if self._software_fp8 else self._index_k_fp8,
                         self._index_k_f32,
                         self.kw_idx.stride(0),
                         total_slots,
@@ -2514,7 +2559,7 @@ class _MTPLane(_MTPCacheWriteLane):
                 (
                     self.q_idx,
                     self.kw_idx,
-                    self.q_idx_fp8,
+                    self.q_idx_fp8.view(torch.uint8) if self._software_fp8 else self.q_idx_fp8,
                     self.query_weights,
                     self.q_idx.stride(0),
                     self.kw_idx.stride(0),

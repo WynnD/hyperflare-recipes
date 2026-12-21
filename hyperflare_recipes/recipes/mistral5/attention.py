@@ -25,9 +25,10 @@ from b12x.preparation import (
 
 from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce
+from hyperflare_recipes.components.fp8_indexer import f32_to_e4m3fn_u8, uses_software_fp8
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
-from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.selected_attention import (
     PreparedSelectedAttention,
     metadata_tensor,
@@ -189,6 +190,7 @@ def _quantize_dsa_queries_and_weights_kernel(
     AMAX_FLOOR: tl.constexpr,
     HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    SOFTWARE_FP8: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
@@ -199,9 +201,13 @@ def _quantize_dsa_queries_and_weights_kernel(
     scale = amax / 448.0
     scale = ((scale.to(tl.uint32, bitcast=True) + 0x7FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
     inv = tl.where(scale > 0.0, 1.0 / scale, 0.0)
-    q_fp8 = tl.clamp(x * inv, -448.0, 448.0).to(tl.float8e4nv)
+    clamped = tl.clamp(x * inv, -448.0, 448.0)
+    if SOFTWARE_FP8:
+        q_u8 = f32_to_e4m3fn_u8(clamped)
+    else:
+        q_u8 = clamped.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     dst_off = (row * HEADS + head) * HEAD_DIM + cols
-    tl.store(q_fp8_u8_ptr + dst_off, q_fp8.to(tl.uint8, bitcast=True))
+    tl.store(q_fp8_u8_ptr + dst_off, q_u8)
 
     raw_w = tl.load(raw_w_ptr + row * raw_w_row_stride + head).to(tl.float32)
     tl.store(w_out_ptr + row * HEADS + head, raw_w * (scale * WEIGHTS_SCALE))
@@ -221,6 +227,7 @@ def _norm_and_write_dsa_index_keys_kernel(
     AMAX_FLOOR: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    SOFTWARE_FP8: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots_ptr + row).to(tl.int64)
@@ -241,12 +248,16 @@ def _norm_and_write_dsa_index_keys_kernel(
     scale = amax / 448.0
     scale = ((scale.to(tl.uint32, bitcast=True) + 0x7FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
     inv = tl.where(scale > 0.0, 1.0 / scale, 0.0)
-    k_fp8 = tl.clamp(normed * inv, -448.0, 448.0).to(tl.float8e4nv)
+    clamped = tl.clamp(normed * inv, -448.0, 448.0)
+    if SOFTWARE_FP8:
+        k_u8 = f32_to_e4m3fn_u8(clamped)
+    else:
+        k_u8 = clamped.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
 
     page = slot // PAGE_SIZE
     off = slot - page * PAGE_SIZE
     page_base = cache_u8_ptr + page * cache_page_stride
-    tl.store(page_base + off * HEAD_DIM + cols, k_fp8.to(tl.uint8, bitcast=True))
+    tl.store(page_base + off * HEAD_DIM + cols, k_u8)
     scale_ptr = (page_base + PAGE_SIZE * HEAD_DIM + off * 4).to(tl.pointer_type(tl.float32))
     tl.store(scale_ptr, scale)
 
@@ -521,24 +532,15 @@ class PreparedDSAIndexer:
         ):
             record_numeric_tensor(tensor)
 
-        if isinstance(weights.wq_b, torch.Tensor):
-            self.proj_q = UnquantizedProjection(
-                scratch.q_normed,
-                weights.wq_b,
-                scratch.q_raw,
-                session=session,
-                name=f"{name}.wq_b",
-            )
-        else:
-            self.proj_q = QuantizedProjection(
-                scratch.q_normed,
-                weights.wq_b,
-                scratch.q_raw,
-                session=session,
-                name=f"{name}.wq_b",
-                workspace=workspace,
-                activation_mode=activation_mode,
-            )
+        self.proj_q = prepare_projection(
+            scratch.q_normed,
+            weights.wq_b,
+            scratch.q_raw,
+            session=session,
+            name=f"{name}.wq_b",
+            workspace=workspace,
+            activation_mode=activation_mode,
+        )
         self.proj_kw = UnquantizedProjection(
             source,
             weights.wk_weights_proj,
@@ -570,6 +572,7 @@ class PreparedDSAIndexer:
             **self._ln_options,
         ).compiled
 
+        software_fp8 = uses_software_fp8(self.device)
         self._qw_grid = (self.tokens, self.n_heads, 1)
         self._qw_options = dict(
             q_row_stride=int(scratch.q_raw.stride(0)),
@@ -578,6 +581,7 @@ class PreparedDSAIndexer:
             AMAX_FLOOR=_DSA_AMAX_FLOOR,
             HEADS=self.n_heads,
             HEAD_DIM=self.head_dim,
+            SOFTWARE_FP8=software_fp8,
             num_warps=2,
         )
         self._qw_compiled = prepare_triton(
@@ -600,6 +604,7 @@ class PreparedDSAIndexer:
             AMAX_FLOOR=_DSA_AMAX_FLOOR,
             HEAD_DIM=self.head_dim,
             PAGE_SIZE=PAGE_TOKENS,
+            SOFTWARE_FP8=software_fp8,
             num_warps=2,
         )
         self._kw_compiled = prepare_triton(
@@ -1090,27 +1095,16 @@ class PreparedSparseMQA:
         self.context = context
         self.last_selected_positions: torch.Tensor | None = None
 
-        if isinstance(weights.qkv_proj, torch.Tensor):
-            if encoded is not None:
-                raise ValueError(f"{name}.qkv_proj: unquantized projection does not accept pre-encoded MXFP8 input")
-            self.proj_qkv = UnquantizedProjection(
-                source,
-                weights.qkv_proj,
-                scratch.qkv,
-                session=session,
-                name=f"{name}.qkv_proj",
-            )
-        else:
-            self.proj_qkv = QuantizedProjection(
-                source,
-                weights.qkv_proj,
-                scratch.qkv,
-                session=session,
-                name=f"{name}.qkv_proj",
-                workspace=workspace,
-                activation_mode=activation_mode,
-                encoded=encoded,
-            )
+        self.proj_qkv = prepare_projection(
+            source,
+            weights.qkv_proj,
+            scratch.qkv,
+            session=session,
+            name=f"{name}.qkv_proj",
+            workspace=workspace,
+            activation_mode=activation_mode,
+            encoded=encoded,
+        )
 
         if weights.indexer is not None:
             if cache.index_k_cache is None or scratch.indexer is None:
@@ -1315,24 +1309,15 @@ class PreparedSparseMQA:
                 self._dcp_pipelined = True
 
         attn_flat = scratch.attn_out.view(self.tokens, self.q_size)
-        if isinstance(weights.wo, torch.Tensor):
-            self.proj_out = UnquantizedProjection(
-                attn_flat,
-                weights.wo,
-                scratch.output,
-                session=session,
-                name=f"{name}.wo",
-            )
-        else:
-            self.proj_out = QuantizedProjection(
-                attn_flat,
-                weights.wo,
-                scratch.output,
-                session=session,
-                name=f"{name}.wo",
-                workspace=workspace,
-                activation_mode=activation_mode,
-            )
+        self.proj_out = prepare_projection(
+            attn_flat,
+            weights.wo,
+            scratch.output,
+            session=session,
+            name=f"{name}.wo",
+            workspace=workspace,
+            activation_mode=activation_mode,
+        )
 
         self.all_reduce = (
             PreparedAllReduce(

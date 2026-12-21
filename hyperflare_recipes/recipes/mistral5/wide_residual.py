@@ -112,8 +112,12 @@ def should_emit_fused_mxfp8(
 
     if activation_mode == "a16":
         return False
-    if device is not None and sm103_projection.is_sm103(device):
-        return False
+    if device is not None:
+        if sm103_projection.is_sm103(device):
+            return False
+        dev = torch.device(device)
+        if dev.type == "cuda" and torch.cuda.is_available() and torch.cuda.get_device_capability(dev) < (8, 9):
+            return False
     if activation_mode == "quantized":
         return True
     if activation_mode == "auto":

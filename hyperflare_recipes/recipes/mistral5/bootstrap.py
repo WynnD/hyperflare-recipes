@@ -63,6 +63,7 @@ from hyperflare_recipes.components.speculation import (
 )
 from hyperflare_recipes.components.token_state import PreparedTokenState
 from hyperflare_recipes.components.vocabulary_logprobs import PreparedVocabularyParallelLogprobs
+from hyperflare_recipes.components.exl3 import release_exl3_session_state
 from hyperflare_recipes.components.steering import gather_token_steering_scale
 from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
@@ -96,8 +97,8 @@ from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
-from ignition.preparation.execution import GraphSignature
 from ignition.preparation.compile_pool import worker_device_bytes_override
+from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import release_page_cache, release_unused, tuning_growth_bytes_override
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.disposable import storage_ranges
@@ -1864,7 +1865,12 @@ class _PreparedSpeculativeRound:
             logit_rows=batch * width,
             steering=(ctx.inputs.steering_scales is not None),
         )
-        verify_overlap = ctx.stream_overlap and (ctx.weights.shard.world_size > 1 or batch * width >= 16 or ctx.offload_overlap)
+        verify_overlap = ctx.stream_overlap and (
+            ctx.weights.shard.world_size > 1
+            or batch * width >= 16
+            or ctx.offload_overlap
+            or ctx.weights.config.is_hf_exl3
+        )
         self.verify_decoder = PreparedMistral5Decoder(
             ctx.weights,
             ctx.pool,
@@ -3069,6 +3075,7 @@ class _RankCleanup:
             except Exception:
                 pass
         if self.session is not None:
+            release_exl3_session_state(self.session)
             self.session.close()
         if self.grammar_delivery is not None:
             self.grammar_delivery.close()
@@ -3237,8 +3244,11 @@ def _prepare_rank_body(
                 )
 
         dcp_shards = None if context is None else context.shards
+        params_file = snapshot / "params.json"
+        if not params_file.is_file():
+            params_file = snapshot / "config.json"
         tuning_identity, forward_namespace, identity = _preparation_identities(
-            json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
+            json.loads(params_file.read_text(encoding="utf-8")),
             [s.header_sha256 for s in manifest.shards],
             config,
             shard.world_size,
@@ -4021,8 +4031,16 @@ def _prepare_rank_body(
     vision_storage = None
     torch.cuda.empty_cache()
 
-    growth_scope = _tuning_growth_scope(device)
-    compile_scope = _compile_worker_scope(device)
+    growth_scope = (
+        tuning_growth_bytes_override(256 << 20)
+        if model_cfg.is_hf_exl3 and _is_low_vram_discrete_gpu(device)
+        else _tuning_growth_scope(device)
+    )
+    compile_scope = (
+        worker_device_bytes_override(256 << 20)
+        if model_cfg.is_hf_exl3 and _is_low_vram_discrete_gpu(device)
+        else _compile_worker_scope(device)
+    )
     with phase(progress, "Prepare and tune kernels") as stage, transient_storage_context(core_storage), growth_scope:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
 
@@ -4037,6 +4055,11 @@ def _prepare_rank_body(
 
     from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
+    compiled_kinds = (
+        tuple(k for k in _COMPILED_KINDS if k != "resume")
+        if model_cfg.is_hf_exl3
+        else _COMPILED_KINDS
+    )
     with compile_scope:
         graphs, compiled = capture_forwards(
             forwards,
@@ -4054,7 +4077,7 @@ def _prepare_rank_body(
             materialize=materialize,
             warmup_storage=core_storage,
             compile_options=pdl_compile_options(device),
-            compile_kinds=_COMPILED_KINDS,
+            compile_kinds=compiled_kinds,
         )
     cleanup.graphs = graphs
     tiered_export = tiered.export_kwargs(

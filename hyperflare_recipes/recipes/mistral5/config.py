@@ -574,12 +574,163 @@ class Mistral5Config:
     mtp: MTPConfig | None
     blocks: tuple[FusedBlockSpec, ...]
     pack_mxfp4_routed_experts: bool = False
+    is_hf_exl3: bool = False
 
     @classmethod
     def load(cls, snapshot: str | Path) -> Mistral5Config:
         path = Path(snapshot)
-        params_path = path / "params.json" if path.is_dir() else path
-        return cls.from_dict(json.loads(params_path.read_text(encoding="utf-8")))
+        if path.is_dir():
+            params_path = path / "params.json"
+            if params_path.is_file():
+                return cls.from_dict(json.loads(params_path.read_text(encoding="utf-8")))
+            config_path = path / "config.json"
+            if config_path.is_file():
+                return cls.from_hf_dict(json.loads(config_path.read_text(encoding="utf-8")))
+            raise FileNotFoundError(f"{path}: missing params.json or config.json")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if "text_config" in raw and raw.get("model_type") == "nemochonk":
+            return cls.from_hf_dict(raw)
+        return cls.from_dict(raw)
+
+    @classmethod
+    def from_hf_dict(cls, raw: Mapping[str, Any]) -> Mistral5Config:
+        """Parse Hugging Face NemoChonk ``config.json`` (including EXL3 checkpoints)."""
+        text = raw.get("text_config", raw)
+        if not isinstance(text, Mapping):
+            raise ValueError("HF NemoChonk config requires text_config mapping")
+        pattern = text.get("hybrid_layer_pattern")
+        if not isinstance(pattern, str) or not pattern:
+            raise ValueError("HF NemoChonk config requires a nonempty hybrid_layer_pattern")
+        quant_raw = raw.get("quantization_config")
+        is_exl3 = isinstance(quant_raw, Mapping) and str(quant_raw.get("quant_method", "")).lower() == "exl3"
+
+        ffn_type = str(text.get("ffn_type", "squared_relu"))
+        if ffn_type != "squared_relu":
+            raise ValueError(f"Unsupported Mistral 5 ffn_type: {ffn_type!r}")
+        tied_embeddings = _require_bool(text, "tie_word_embeddings", default=False)
+        if tied_embeddings:
+            raise ValueError("Mistral 5 tied_embeddings=True is not supported")
+        router_bias_space = str(text.get("moe_router_bias_space", "score"))
+        if router_bias_space not in ("score", "logit"):
+            raise ValueError(f"Unsupported Mistral 5 MoE router_bias_space: {router_bias_space!r}")
+
+        gdp = GDPConfig(
+            n_qk_heads=_require_pos_int(text, "gdp_n_qk_heads"),
+            n_v_heads=_require_pos_int(text, "gdp_n_v_heads"),
+            qk_head_dim=_require_pos_int(text, "gdp_qk_head_dim"),
+            v_head_dim=_require_pos_int(text, "gdp_v_head_dim"),
+            conv_kernel_size=_require_pos_int(text, "gdp_conv_kernel_size"),
+            output_gate="mamba2",
+            decay_activation="softplus",
+            decay_lower_bound=None
+            if text.get("gdp_decay_lower_bound") is None
+            else float(text["gdp_decay_lower_bound"]),
+            num_householder=_require_pos_int(text, "gdp_num_householder"),
+        )
+        if gdp.n_qk_heads != gdp.n_v_heads:
+            raise ValueError(
+                f"Mistral 5 GDP expects equal QK and V heads, got {gdp.n_qk_heads} vs {gdp.n_v_heads}"
+            )
+        dsa = DSAConfig(
+            topk=_require_pos_int(text, "dsa_topk"),
+            n_heads=_require_pos_int(text, "dsa_n_heads"),
+            head_dim=_require_pos_int(text, "dsa_head_dim"),
+            rope_head_dim=0,
+            match_nope=True,
+            ssmax_scaling=False,
+            norm_eps=_require_float(text, "dsa_norm_eps"),
+            sharing=None,
+            fp8_indexer=True,
+            # Block-128 FP8 E4M3FN KV cache works natively on SM89+ and via software E4M3FN->BF16 on SM80/SM86.
+            fp8_kv_cache=True,
+        )
+        moe = MoEConfig(
+            num_experts=_require_pos_int(text, "moe_num_experts"),
+            num_experts_per_tok=_require_pos_int(text, "moe_num_experts_per_tok"),
+            num_expert_groups=1,
+            num_expert_groups_per_tok=1,
+            routed_scale=_require_float(text, "moe_routed_scale"),
+            expert_hidden_dim=_require_pos_int(text, "moe_expert_hidden_dim"),
+            num_shared_experts=_require_nonneg_int(text, "moe_num_shared_experts"),
+            expert_latent_dim=_require_pos_int(text, "moe_expert_latent_dim"),
+            expert_latent_rms_norm=_require_bool(text, "moe_expert_latent_rms_norm", default=True),
+            shortcut_moe_pos1=_require_bool(text, "moe_shortcut_pos1", default=True),
+            experts_fake_quant=None,
+            renorm_strategy="NORMALIZED_SIGMOID",
+            use_load_balancing_bias=True,
+            router_bias_space=router_bias_space,
+            route_every_n=1,
+            first_k_dense_replace=0,
+        )
+        if moe.num_experts_per_tok > moe.num_experts:
+            raise ValueError(
+                f"Mistral 5 MoE num_experts_per_tok ({moe.num_experts_per_tok}) exceeds "
+                f"num_experts ({moe.num_experts})"
+            )
+        wide_residual = WideResidualConfig(
+            num_residuals=_require_pos_int(text, "wide_residual_num_streams"),
+            wide_embedding=False,
+            write_init_scale=1.0,
+            retention_init=1.0,
+            max_forget=_require_float(text, "wide_residual_max_forget"),
+        )
+        mtp: MTPConfig | None = None
+        if text.get("mtp_num_hidden_layers"):
+            mtp_dsa = DSAConfig(
+                topk=int(text.get("mtp_dsa_topk", dsa.topk)),
+                n_heads=int(text.get("mtp_dsa_n_heads", dsa.n_heads)),
+                head_dim=int(text.get("mtp_dsa_head_dim", dsa.head_dim)),
+                rope_head_dim=0,
+                match_nope=True,
+                ssmax_scaling=False,
+                norm_eps=float(text.get("mtp_dsa_norm_eps", dsa.norm_eps)),
+                sharing=None,
+                fp8_indexer=True,
+                fp8_kv_cache=False,
+            )
+            mtp = MTPConfig(
+                n_layers=_require_pos_int(text, "mtp_num_hidden_layers"),
+                depth=_require_pos_int(text, "mtp_depth"),
+                target_activation_layers="-1",
+                norm_strategy=str(text.get("mtp_norm_strategy", "megatron")),
+                is_moe=_require_bool(text, "mtp_is_moe", default=True),
+                nope="nope",
+                shortcut_moe=_require_bool(text, "mtp_shortcut_moe", default=True),
+                dsa=mtp_dsa,
+            )
+        blocks = _build_fused_blocks(pattern, dsa, moe)
+        cfg = cls(
+            dim=_require_pos_int(text, "hidden_size"),
+            n_layers=len(pattern),
+            head_dim=_require_pos_int(text, "head_dim"),
+            hidden_dim=_require_pos_int(text, "intermediate_size"),
+            n_heads=_require_pos_int(text, "num_attention_heads"),
+            n_kv_heads=_require_pos_int(text, "num_key_value_heads"),
+            rope_theta=1_000_000.0,
+            norm_eps=_require_float(text, "rms_norm_eps"),
+            vocab_size=_require_pos_int(text, "vocab_size"),
+            tied_embeddings=tied_embeddings,
+            max_position_embeddings=_require_pos_int(text, "max_position_embeddings"),
+            nope="nope",
+            hybrid_layer_pattern=pattern,
+            layer_naming_convention="hf_nemochonk",
+            ffn_type=ffn_type,
+            squared_relu_tanh_clamp_scale=_require_float(text, "squared_relu_tanh_clamp_scale"),
+            unemb_logits_in_fp32=_require_bool(text, "unemb_logits_in_fp32", default=True),
+            gdp=gdp,
+            dsa=dsa,
+            moe=moe,
+            wide_residual=wide_residual,
+            quantization=None,
+            vision=None,
+            mtp=mtp,
+            blocks=blocks,
+            pack_mxfp4_routed_experts=False,
+            is_hf_exl3=is_exl3,
+        )
+        if cfg.n_kv_heads != 1:
+            raise ValueError(f"Mistral 5 sparse MQA requires n_kv_heads=1, got {cfg.n_kv_heads}")
+        return cfg
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> Mistral5Config:

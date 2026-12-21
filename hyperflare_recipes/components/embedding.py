@@ -20,7 +20,15 @@ class PreparedEmbedding:
     """
 
     def __init__(self, weight, ids, output, *, session, name, num_rows=None):
+        from .exl3 import EXL3EmbeddingWeight, PreparedEXL3Embedding
+
         self.weight, self.ids, self.output, self.num_rows = weight, ids, output, num_rows
+        if isinstance(weight, EXL3EmbeddingWeight):
+            self._exl3 = PreparedEXL3Embedding(weight, ids, output, session=session, name=name, num_rows=num_rows)
+            self.arguments = None
+            self.plan = None
+            return
+        self._exl3 = None
         self.arguments = {"out": output, "num_rows": num_rows}
         self.plan = embedding.plan(embedding.query_from_call(weight, ids, **self.arguments), device=weight.device)
         def prepare(state):
@@ -32,6 +40,14 @@ class PreparedEmbedding:
 
     def functional(self, *, session, dynamic_inputs=False):
         """Allocate embedding rows inside the traced forward."""
+        if self._exl3 is not None:
+            self._exl3.functional(session=session, dynamic_inputs=dynamic_inputs)
+            if self.output is not None:
+                self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
+                self.output = None
+            if dynamic_inputs:
+                self.ids = self.num_rows = None
+            return self
         if self.output is not None:
             self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
             self.output = None
@@ -41,6 +57,8 @@ class PreparedEmbedding:
         return self
 
     def __call__(self, ids=None, *, token_ids=None, num_rows=None):
+        if self._exl3 is not None:
+            return self._exl3(ids, token_ids=token_ids, num_rows=num_rows)
         if token_ids is not None:
             if ids is not None:
                 raise ValueError("embedding token IDs must be supplied once")

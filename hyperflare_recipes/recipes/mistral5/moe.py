@@ -422,9 +422,11 @@ class PreparedLatentMoE:
         if shortcut_source.shape != ffn_source.shape or shortcut_source.dtype != torch.bfloat16:
             raise ValueError("PreparedLatentMoE requires matching BF16 shortcut and FFN sources")
         is_offloaded = bool(getattr(weights.experts, "_is_offloaded_layer_scales", False))
-        if not is_offloaded and not hasattr(weights.experts, "plan"):
+        is_exl3_experts = bool(getattr(weights.experts, "_is_exl3_routed_experts", False))
+        if not is_offloaded and not is_exl3_experts and not hasattr(weights.experts, "plan"):
             raise TypeError(
-                "PreparedLatentMoE requires b12x-prepared experts (load with prepare_b12x=True) or OffloadedLayerScales"
+                "PreparedLatentMoE requires b12x-prepared experts (load with prepare_b12x=True), "
+                "EXL3RoutedExpertsWeight, or OffloadedLayerScales"
             )
 
         self.weights = weights
@@ -478,26 +480,41 @@ class PreparedLatentMoE:
             workspace=routed_workspace,
             activation_mode=activation_mode,
         )
-        tiered_kwargs = (
-            {
-                "local_ids": scratch.tiered_local_ids,
-                "local_weights": scratch.tiered_local_weights,
-            }
-            if is_offloaded
-            else {}
-        )
-        self.experts = PreparedRoutedExperts(
-            scratch.latent,
-            weights.experts,
-            scratch.routes.ids,
-            scratch.routes.weights,
-            scratch.expert_out,
-            session=session,
-            name=f"{name}.experts",
-            workspace=routed_workspace,
-            reserve_sms=reserve_sms,
-            **tiered_kwargs,
-        )
+        if is_exl3_experts:
+            from hyperflare_recipes.components.exl3 import PreparedEXL3RoutedExperts
+
+            self.experts = PreparedEXL3RoutedExperts(
+                scratch.latent,
+                weights.experts,
+                scratch.routes.ids,
+                scratch.routes.weights,
+                scratch.expert_out,
+                session=session,
+                name=f"{name}.experts",
+                workspace=routed_workspace,
+                reserve_sms=reserve_sms,
+            )
+        else:
+            tiered_kwargs = (
+                {
+                    "local_ids": scratch.tiered_local_ids,
+                    "local_weights": scratch.tiered_local_weights,
+                }
+                if is_offloaded
+                else {}
+            )
+            self.experts = PreparedRoutedExperts(
+                scratch.latent,
+                weights.experts,
+                scratch.routes.ids,
+                scratch.routes.weights,
+                scratch.expert_out,
+                session=session,
+                name=f"{name}.experts",
+                workspace=routed_workspace,
+                reserve_sms=reserve_sms,
+                **tiered_kwargs,
+            )
         self._is_tiered_experts = bool(getattr(self.experts, "_is_tiered_routed_experts", False))
         self.routed_all_reduce = (
             PreparedAllReduce(

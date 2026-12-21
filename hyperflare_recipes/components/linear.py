@@ -65,18 +65,28 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
                        bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None):
     """Bind a projection without changing its checkpoint weight representation."""
     from .block_fp8 import BlockFP8Projection, BlockFP8Weight
+    from .exl3 import EXL3TrellisWeight, TrellisProjection
     from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
     from .weights import GroupedLinearWeights
 
-    if source_activation != "identity" and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight)):
+    if source_activation != "identity" and isinstance(
+        weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight, EXL3TrellisWeight)
+    ):
         raise ValueError(f"{name}: source_activation={source_activation!r} requires a blockscaled QuantizedProjection")
-    if bias is not None and isinstance(weight, (GroupedLinearWeights, BlockFP8Weight, TensorFP8Weight)):
-        raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, or tensor-FP8 projections")
-    if encoded is not None and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight)):
+    if bias is not None and isinstance(
+        weight, (GroupedLinearWeights, BlockFP8Weight, TensorFP8Weight, EXL3TrellisWeight)
+    ):
+        raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, tensor-FP8, or EXL3 projections")
+    if encoded is not None and isinstance(
+        weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight, EXL3TrellisWeight)
+    ):
         raise ValueError(f"{name}: encoded requires a blockscaled QuantizedProjection")
     if isinstance(weight, GroupedLinearWeights):
         return PreparedProjectionGroup(source, weight, output, session=session, name=name, workspace=workspace,
                                        activation_mode=activation_mode, staging=staging)
+    if isinstance(weight, EXL3TrellisWeight):
+        return TrellisProjection(source, weight, output, session=session, name=name, workspace=workspace,
+                                 activation_mode=activation_mode)
     if isinstance(weight, torch.Tensor):
         return UnquantizedProjection(source, weight, output, session=session, name=name, bias=bias)
     if isinstance(weight, BlockFP8Weight):
@@ -115,6 +125,7 @@ class PreparedProjectionGroup:
 
     def __init__(self, source, weight, output, *, session, name, workspace, activation_mode, staging):
         from .block_fp8 import BlockFP8Weight
+        from .exl3 import EXL3TrellisWeight
         from .tensor_fp8 import TensorFP8Weight
 
         self.output = output
@@ -122,7 +133,7 @@ class PreparedProjectionGroup:
         self.projections, self.copies = [], []
         for index, (part, target) in enumerate(zip(weight.parts, output.split(weight.widths, dim=-1), strict=True)):
             destination = target
-            if not isinstance(part, (torch.Tensor, BlockFP8Weight, TensorFP8Weight)) and not target.is_contiguous():
+            if not isinstance(part, (torch.Tensor, BlockFP8Weight, TensorFP8Weight, EXL3TrellisWeight)) and not target.is_contiguous():
                 if (staging is None or not staging.is_contiguous() or staging.numel() < target.numel()
                         or staging.dtype != target.dtype or staging.device != target.device):
                     raise ValueError("mixed packed projections require caller-owned contiguous staging")

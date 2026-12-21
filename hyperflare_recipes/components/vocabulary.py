@@ -72,6 +72,7 @@ class PreparedVocabularyProjection:
                 or row_indices.device != source.device or row_indices.shape != (output.shape[0],)
                 or output.shape[0] < rows):
             raise ValueError("vocabulary row indices require one device int64 index per expanded output row")
+        from .exl3 import EXL3TrellisWeight, TrellisProjection
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 
         self.row_indices = row_indices
@@ -85,6 +86,11 @@ class PreparedVocabularyProjection:
                 raise ValueError("vocabulary projection plan_override is not supported for TensorFP8Weight")
             self.projection = TensorFP8Projection(source, weight, local_output,
                 session=session, name=f"{name}.projection")
+        elif isinstance(weight, EXL3TrellisWeight):
+            if plan_override is not None:
+                raise ValueError("vocabulary projection plan_override is not supported for EXL3TrellisWeight")
+            self.projection = TrellisProjection(source, weight, local_output,
+                session=session, name=f"{name}.projection", workspace=workspace, activation_mode=activation_mode)
         else:
             if local_output.dtype == torch.float32:
                 self.projection = WidenedQuantizedProjection(source, weight, local_output,

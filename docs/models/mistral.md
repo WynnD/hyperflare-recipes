@@ -292,6 +292,37 @@ default checkpoint preparation.
   cross-node RoCE TP, and SM103/SM121 execution are `implemented` but
   unqualified (tracked in [`docs/TODO.txt`](../TODO.txt)).
 
+## EXL3 MUL1 checkpoints and Ampere preparation
+
+Hugging Face NemoChonk EXL3 MUL1 checkpoints (`model_type="nemochonk"`,
+`architectures=["NemoChonkForConditionalGeneration"]`,
+`quantization_config.quant_method="exl3"`, MUL1 sentinel `0x83DCD12D`) are
+resolved by passing a local directory or Hugging Face repository path to
+`ignition export`.
+
+- **Execution path:** Reusable EXL3 primitives in
+  `hyperflare_recipes/components/exl3.py` back dense linear projections
+  (`TrellisProjection`), 4-bit row-table embeddings with 256-point FWHT
+  (`PreparedEXL3Embedding`), and routed MoE experts
+  (`PreparedEXL3RoutedExperts`, dispatching `tokens <= 8` on compute capability
+  `< (9, 0)` to the 2-kernel `b12x` small-M MoE path and using the W4A16
+  trellis GEMM + Hadamard-128 pipeline otherwise). Backbone Sparse MQA KV
+  caches remain block-128 FP8 E4M3FN (software-encoded on SM80/SM86), while
+  MTP Sparse MQA KV caches remain BF16.
+- **Constraints and admission:** EXL3 checkpoints prepare at TP1 only and
+  auto-resolve to `--language-model-only` because EXL3 vision tower loading is
+  unimplemented (`--image-concurrency` is rejected). Ampere SM80/SM86
+  preparation is restricted to EXL3 checkpoints; MXFP4 checkpoints reject
+  SM80/SM86 during planning. `--gdp-quantization`, `--draft-head-quantization`,
+  and `--enable-offload` are rejected for EXL3 checkpoints. On discrete TP1
+  GPUs with at most 36 GiB VRAM, EXL3 preparation caps headroom at 384 MiB and
+  uses 256 MiB tuning/compile-worker device overrides.
+- **Qualification:** Single-GPU SM86 (RTX 3090, 24 GiB) TP1 language-model-only
+  `ignition export` and live `flare run` serving have been exercised with a
+  1.78 bpw QAD `NemoChonk-Nano-95B-A7B-Preview` EXL3 checkpoint at
+  `--max-concurrency 2 --prefill-chunk-size 1024`. SM80, SM89, and multimodal
+  EXL3 execution remain unqualified.
+
 ## Runtime steering
 
 `--steering-sidecar PATH` loads a safetensors steering sidecar

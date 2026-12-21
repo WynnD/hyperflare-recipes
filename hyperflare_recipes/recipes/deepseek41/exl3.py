@@ -16,6 +16,15 @@ import re
 import torch
 from ignition.progress import phase
 
+from hyperflare_recipes.components.exl3 import (
+    EXL3_DENSE_BITS,
+    EXL3_EXPERT_BITS,
+    EXL3_MUL1_SENTINEL,
+    _exl3_bits_from_tile_i16,
+    _exl3_half_bits,
+    _normalize_exl3_bits,
+    validate_mul1_sentinel,
+)
 from hyperflare_recipes.components.weights import (
     _aligned_range,
     prepare_experts_weights,
@@ -48,80 +57,10 @@ __all__ = [
     "validate_mul1_sentinel",
 ]
 
-EXL3_MUL1_SENTINEL = 0x83DCD12D
 EXL3_HADAMARD_BLOCK_SIZE = 128
 EXL3_SLOT_CHANNELS = 32
-EXL3_EXPERT_BITS: tuple[int | float, ...] = (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
-EXL3_DENSE_BITS: tuple[int | float, ...] = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8)
 _DEFAULT_CHUNK_N = 4096
 _EXPERT_COPY_BATCH = 64
-
-
-def _normalize_exl3_bits(
-    bits: object, *, allowed: tuple[int | float, ...] = EXL3_DENSE_BITS
-) -> int | float:
-    """Validate and canonicalize an EXL3 bitrate (integer rates as ``int``, half-bit rates as ``float``)."""
-    if isinstance(bits, bool):
-        raise ValueError(
-            f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
-        )
-    if isinstance(bits, numbers.Integral):
-        canonical: int | float = int(bits)
-    elif isinstance(bits, numbers.Real):
-        value = float(bits)
-        if not math.isfinite(value):
-            raise ValueError(
-                f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
-            )
-        doubled = value * 2.0
-        if not doubled.is_integer():
-            raise ValueError(
-                f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
-            )
-        half = int(doubled)
-        if value != half / 2.0:
-            raise ValueError(
-                f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
-            )
-        canonical = half // 2 if half % 2 == 0 else half / 2.0
-    else:
-        raise ValueError(
-            f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
-        )
-    if not any(type(v) is type(canonical) and v == canonical for v in allowed):
-        raise ValueError(
-            f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
-        )
-    return canonical
-
-
-def _exl3_half_bits(
-    bits: int | float, *, allowed: tuple[int | float, ...] = EXL3_DENSE_BITS
-) -> int:
-    """Return ``2 * bits`` as an exact integer (e.g. ``2.5 -> 5``, ``3 -> 6``)."""
-    canonical = _normalize_exl3_bits(bits, allowed=allowed)
-    return canonical * 2 if type(canonical) is int else int(canonical * 2)
-
-
-def _exl3_bits_from_tile_i16(
-    tile_i16: int,
-    *,
-    allowed: tuple[int | float, ...],
-    name: str = "EXL3 trellis",
-) -> int | float:
-    """Decode and validate canonical EXL3 bitrate from a tile's int16 width (``8 * half_bits``)."""
-    if isinstance(tile_i16, bool) or tile_i16 <= 0 or tile_i16 % 8 != 0:
-        raise ValueError(
-            f"{name}: invalid tile width {tile_i16}; expected a positive multiple of 8"
-        )
-    half_bits = tile_i16 // 8
-    canonical: int | float = half_bits // 2 if half_bits % 2 == 0 else half_bits / 2.0
-    if not any(type(v) is type(canonical) and v == canonical for v in allowed):
-        raise ValueError(
-            f"{name}: unsupported EXL3 MUL1 bitrate K{canonical} (tile width {tile_i16}); "
-            f"expected one of {allowed}"
-        )
-    return canonical
 
 
 class Exl3DequantCache:
@@ -376,30 +315,6 @@ def validate_exl3_quantization(quant: object) -> None:
         _validate_exl3_avg_bits(quant["avg_bits"])
     if quant.get("mtp_bits") is not None:
         _validate_exl3_mtp_bits(quant["mtp_bits"])
-
-
-def validate_mul1_sentinel(value: torch.Tensor | int, *, name: str) -> None:
-    """Reject any EXL3 tensor whose codebook sentinel does not equal MUL1 ``0x83DCD12D``."""
-    if isinstance(value, torch.Tensor):
-        if value.numel() != 1:
-            raise ValueError(
-                f"{name}: expected scalar .mul1 sentinel, got shape {tuple(value.shape)}"
-            )
-        if value.dtype not in (torch.int32, torch.uint32, torch.int64):
-            raise TypeError(
-                f"{name}: expected int32/uint32 .mul1 sentinel, got {value.dtype}"
-            )
-        raw = int(value.item())
-    elif isinstance(value, int) and not isinstance(value, bool):
-        raw = int(value)
-    else:
-        raise TypeError(f"{name}: invalid .mul1 sentinel type {type(value).__name__}")
-    masked = raw & 0xFFFFFFFF
-    if masked != EXL3_MUL1_SENTINEL:
-        raise ValueError(
-            f"{name}: expected EXL3 MUL1 sentinel {EXL3_MUL1_SENTINEL:#010x}, "
-            f"got {masked:#010x}"
-        )
 
 
 def mul1_codebook_lut(

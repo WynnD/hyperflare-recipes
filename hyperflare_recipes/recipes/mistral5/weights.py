@@ -18,6 +18,7 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.steering import SteeringSidecarV2
 from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
+    GroupedLinearWeights,
     _aligned_range,
     prepare_experts_weights,
     quantize_bf16_linear_as_mxfp8,
@@ -146,6 +147,31 @@ def validate_checkpoint_inventory(
     include_vision: bool = True,
 ) -> dict[str, int]:
     """Verify every checkpoint tensor matches the expected name, dtype, and shape schema."""
+    if manifest.config.is_hf_exl3:
+        required = (
+            "model.language_model.embed_tokens.trellis",
+            "model.language_model.embed_tokens.signs",
+            "model.language_model.wide_residual_readout.read_logit",
+            "model.language_model.norm.weight",
+            "lm_head.trellis",
+            "lm_head.suh",
+            "lm_head.svh",
+            "lm_head.mul1",
+        )
+        missing = [name for name in required if name not in manifest.tensors]
+        if missing:
+            raise CheckpointError(f"Mistral 5 HF EXL3 checkpoint missing required tensors: {missing}")
+        if include_mtp and "mtp.fc.trellis" not in manifest.tensors:
+            raise CheckpointError("Mistral 5 HF EXL3 checkpoint missing mtp.fc.trellis for MTP")
+        backbone_n = sum(1 for k in manifest.tensors if k.startswith(("model.language_model.", "lm_head.")))
+        mtp_n = sum(1 for k in manifest.tensors if k.startswith("mtp.")) if include_mtp else 0
+        vision_n = (
+            sum(1 for k in manifest.tensors if k.startswith(("model.vision_tower.", "model.multi_modal_projector.")))
+            if include_vision
+            else 0
+        )
+        return {"total": backbone_n + mtp_n + vision_n, "backbone": backbone_n, "mtp": mtp_n, "vision": vision_n}
+
     expected = manifest.config.expected_checkpoint_tensors(
         include_mtp=include_mtp, include_vision=include_vision
     )
@@ -795,14 +821,166 @@ class Mistral5WeightLoader(DirectWeightLoader):
     def _selected_names(self) -> set[str]:
         selected: set[str] = set()
         for name in self.manifest.tensors:
-            if not self.include_mtp and name.startswith("mtp_"):
+            if not self.include_mtp and (name.startswith("mtp_") or name.startswith("mtp.")):
                 continue
-            if not self.include_vision and name.startswith(_VISION_PREFIXES):
+            if not self.include_vision and (
+                name.startswith(_VISION_PREFIXES)
+                or name.startswith("model.vision_tower.")
+                or name.startswith("model.multi_modal_projector.")
+            ):
                 continue
             if self.prefixes is not None and not name.startswith(self.prefixes):
                 continue
             selected.add(name)
         return selected
+
+    def _load_cast_bf16_linear_group(
+        self,
+        tensor_names: Sequence[str],
+        *,
+        temporary: bool = False,
+    ) -> torch.Tensor:
+        """Load one or more 2D FP16/BF16 linear weights, concatenating along dim 0 as BF16."""
+        self._require_open()
+        parts: list[torch.Tensor] = []
+        for name in tensor_names:
+            src = self._sources[name]
+            if src.ndim != 2 or src.dtype not in (torch.bfloat16, torch.float16):
+                raise ValueError(f"{name}: expected 2D BF16/FP16 matrix, got {src.dtype} {tuple(src.shape)}")
+            tmp = torch.empty(tuple(src.shape), dtype=src.dtype, device=self.device)
+            self._copy(tmp, src, numeric=False)
+            parts.append(tmp)
+        self._session.flush()
+        bf16_parts = [p.to(torch.bfloat16) if p.dtype != torch.bfloat16 else p for p in parts]
+        cat = bf16_parts[0] if len(bf16_parts) == 1 else torch.cat(bf16_parts, dim=0)
+        if temporary:
+            return cat.contiguous()
+        out = persistent_copy(cat.contiguous())
+        record_numeric_tensor(out)
+        return out
+
+    def load_exl3_linear(
+        self,
+        prefix: str,
+        *,
+        temporary: bool = False,
+    ):
+        """Load one EXL3 MUL1 dense linear projection (trellis, suh, svh, mul1)."""
+        from hyperflare_recipes.components.exl3 import (
+            EXL3TrellisWeight,
+            exl3_bits_from_trellis,
+            validate_mul1_sentinel,
+        )
+
+        self._require_open()
+        t_src = self._sources[f"{prefix}.trellis"]
+        suh_src = self._sources[f"{prefix}.suh"]
+        svh_src = self._sources[f"{prefix}.svh"]
+        mul1_src = self._sources[f"{prefix}.mul1"]
+        if t_src.ndim != 3 or t_src.dtype != torch.int16:
+            raise ValueError(f"{prefix}.trellis: expected 3D int16, got {t_src.dtype} {tuple(t_src.shape)}")
+        bits = exl3_bits_from_trellis(tuple(t_src.shape), name=f"{prefix}.trellis")
+        in_features = int(t_src.shape[0]) * 16
+        out_features = int(t_src.shape[1]) * 16
+        alloc = torch.empty if temporary else persistent_empty
+        trellis = alloc(tuple(t_src.shape), dtype=torch.int16, device=self.device)
+        suh = alloc(tuple(suh_src.shape), dtype=torch.float16, device=self.device)
+        svh = alloc(tuple(svh_src.shape), dtype=torch.float16, device=self.device)
+        mul1_tmp = torch.empty(tuple(mul1_src.shape), dtype=mul1_src.dtype, device=self.device)
+        self._copy(trellis, t_src, numeric=not temporary)
+        self._copy(suh, suh_src, numeric=not temporary)
+        self._copy(svh, svh_src, numeric=not temporary)
+        self._copy(mul1_tmp, mul1_src, numeric=False)
+        self._session.flush()
+        validate_mul1_sentinel(mul1_tmp, name=f"{prefix}.mul1")
+        return EXL3TrellisWeight(
+            trellis=trellis,
+            suh=suh,
+            svh=svh,
+            bits=bits,
+            in_features=in_features,
+            out_features=out_features,
+            codebook="mul1",
+        )
+
+    def load_exl3_routed_experts(
+        self,
+        prefix: str,
+        *,
+        expert_ids: Sequence[int] | None = None,
+        temporary: bool = False,
+    ):
+        """Load stacked EXL3 MUL1 routed experts (uniform bitrate per projection)."""
+        from hyperflare_recipes.components.exl3 import (
+            EXL3RoutedExpertsWeight,
+            exl3_bits_from_trellis,
+            validate_mul1_sentinel,
+        )
+
+        self._require_open()
+        if self.shard.world_size != 1:
+            raise ValueError("Mistral 5 EXL3 routed experts currently support TP=1 only")
+        moe_cfg = self.config.moe
+        ids = tuple(range(moe_cfg.num_experts)) if expert_ids is None else tuple(expert_ids)
+        if not ids:
+            raise ValueError(f"{prefix}: Mistral 5 EXL3 routed experts require at least one expert id")
+        count = len(ids)
+        e0 = ids[0]
+        w1_t0 = self._sources[f"{prefix}.experts.{e0}.w1.trellis"]
+        w2_t0 = self._sources[f"{prefix}.experts.{e0}.w2.trellis"]
+        w1_bits = exl3_bits_from_trellis(tuple(w1_t0.shape), name=f"{prefix}.experts.{e0}.w1.trellis")
+        w2_bits = exl3_bits_from_trellis(tuple(w2_t0.shape), name=f"{prefix}.experts.{e0}.w2.trellis")
+        latent = moe_cfg.expert_latent_dim
+        inter = moe_cfg.expert_hidden_dim
+
+        m1_dtype = self._sources[f"{prefix}.experts.{e0}.w1.mul1"].dtype
+        m2_dtype = self._sources[f"{prefix}.experts.{e0}.w2.mul1"].dtype
+        m1_all = torch.empty((count,), dtype=m1_dtype, device=self.device)
+        m2_all = torch.empty((count,), dtype=m2_dtype, device=self.device)
+
+        alloc = torch.empty if temporary else persistent_empty
+        w1_trellis = alloc((count, *w1_t0.shape), dtype=torch.int16, device=self.device)
+        w1_suh = alloc((count, latent), dtype=torch.float16, device=self.device)
+        w1_svh = alloc((count, inter), dtype=torch.float16, device=self.device)
+        w2_trellis = alloc((count, *w2_t0.shape), dtype=torch.int16, device=self.device)
+        w2_suh = alloc((count, inter), dtype=torch.float16, device=self.device)
+        w2_svh = alloc((count, latent), dtype=torch.float16, device=self.device)
+
+        flush_stride = 64
+        for idx, expert in enumerate(ids):
+            ep = f"{prefix}.experts.{expert}"
+            self._copy(w1_trellis[idx], self._sources[f"{ep}.w1.trellis"], numeric=False)
+            self._copy(w1_suh[idx], self._sources[f"{ep}.w1.suh"], numeric=False)
+            self._copy(w1_svh[idx], self._sources[f"{ep}.w1.svh"], numeric=False)
+            self._copy(m1_all[idx], self._sources[f"{ep}.w1.mul1"], numeric=False)
+            self._copy(w2_trellis[idx], self._sources[f"{ep}.w2.trellis"], numeric=False)
+            self._copy(w2_suh[idx], self._sources[f"{ep}.w2.suh"], numeric=False)
+            self._copy(w2_svh[idx], self._sources[f"{ep}.w2.svh"], numeric=False)
+            self._copy(m2_all[idx], self._sources[f"{ep}.w2.mul1"], numeric=False)
+            if (idx + 1) % flush_stride == 0:
+                self._session.flush()
+        self._session.flush()
+        for idx, expert in enumerate(ids):
+            validate_mul1_sentinel(m1_all[idx], name=f"{prefix}.experts.{expert}.w1.mul1")
+            validate_mul1_sentinel(m2_all[idx], name=f"{prefix}.experts.{expert}.w2.mul1")
+        if not temporary:
+            for t in (w1_trellis, w1_suh, w1_svh, w2_trellis, w2_suh, w2_svh):
+                record_numeric_tensor(t)
+        return EXL3RoutedExpertsWeight(
+            w1_trellis=w1_trellis,
+            w1_suh=w1_suh,
+            w1_svh=w1_svh,
+            w2_trellis=w2_trellis,
+            w2_suh=w2_suh,
+            w2_svh=w2_svh,
+            w1_bits=w1_bits,
+            w2_bits=w2_bits,
+            num_experts=count,
+            hidden_size=latent,
+            intermediate_size=inter,
+            clamp_scale=float(self.config.squared_relu_tanh_clamp_scale),
+            codebook="mul1",
+        )
 
     def _has_qscale(self, prefix: str) -> bool:
         return f"{prefix}.qscale_weight" in self._sources
@@ -938,15 +1116,37 @@ class Mistral5WeightLoader(DirectWeightLoader):
         temporary: bool = False,
     ) -> WideResidualWeights:
         conn = f"{prefix}.{branch}_connection"
+        ret_key = (
+            f"{conn}.writer.retention_logit"
+            if self.config.is_hf_exl3
+            else f"{conn}.writer.discount.retention_logit"
+        )
         return WideResidualWeights(
             read_logit=self._load_fp32_vector(f"{conn}.reader.read_logit", temporary=temporary),
             write_logit=self._load_fp32_vector(f"{conn}.writer.write_logit", temporary=temporary),
-            retention_logit=self._load_fp32_vector(
-                f"{conn}.writer.discount.retention_logit", temporary=temporary
-            ),
+            retention_logit=self._load_fp32_vector(ret_key, temporary=temporary),
         )
 
-    def load_embeddings(self, *, temporary: bool = False) -> torch.Tensor:
+    def load_embeddings(self, *, temporary: bool = False):
+        if self.config.is_hf_exl3:
+            from hyperflare_recipes.components.exl3 import EXL3EmbeddingWeight
+
+            self._require_open()
+            t_src = self._sources["model.language_model.embed_tokens.trellis"]
+            s_src = self._sources["model.language_model.embed_tokens.signs"]
+            alloc = torch.empty if temporary else persistent_empty
+            trellis = alloc(tuple(t_src.shape), dtype=torch.int16, device=self.device)
+            signs = alloc(tuple(s_src.shape), dtype=torch.float16, device=self.device)
+            self._copy(trellis, t_src, numeric=not temporary)
+            self._copy(signs, s_src, numeric=not temporary)
+            self._session.flush()
+            return EXL3EmbeddingWeight(
+                trellis=trellis,
+                signs=signs,
+                vocab_size=int(t_src.shape[0]),
+                hidden_size=int(self.config.dim),
+                words_per_group=int(t_src.shape[1]) // int(s_src.shape[0]),
+            )
         if self.host_allocator is not None and not temporary:
             from ignition.preparation import provenance
 
@@ -981,11 +1181,21 @@ class Mistral5WeightLoader(DirectWeightLoader):
         return self.load_tensor("tok_embeddings.weight", temporary=temporary)
 
     def load_readout(self, *, temporary: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.config.is_hf_exl3:
+            read_logit = self._load_fp32_vector(
+                "model.language_model.wide_residual_readout.read_logit", temporary=temporary
+            )
+            norm = self.load_tensor("model.language_model.norm.weight", temporary=temporary)
+            return read_logit, norm
         read_logit = self._load_fp32_vector("wide_residual_readout.read_logit", temporary=temporary)
         norm = self.load_tensor("norm.weight", temporary=temporary)
         return read_logit, norm
 
-    def load_lm_head(self, *, temporary: bool = False) -> torch.Tensor:
+    def load_lm_head(self, *, temporary: bool = False):
+        if self.config.is_hf_exl3:
+            if self.shard.world_size != 1:
+                raise ValueError("Mistral 5 EXL3 lm_head currently supports TP=1 only")
+            return self.load_exl3_linear("lm_head", temporary=temporary)
         rows = self.shard.partition(self.config.vocab_size)
         return self.load_bf16_linear("output", rows=rows, temporary=temporary)
 
@@ -1331,6 +1541,8 @@ class Mistral5WeightLoader(DirectWeightLoader):
         temporary: bool = False,
     ) -> BlockWeights:
         """Load one complete fused decoder block (mixer + optional dense FFN or shortcut MoE)."""
+        if self.config.is_hf_exl3:
+            return self._load_hf_exl3_block(block_idx, expert_ids=expert_ids, temporary=temporary)
         if gdp_quantization not in (None, "mxfp8"):
             raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
         spec = self.config.blocks[block_idx]
@@ -1424,6 +1636,187 @@ class Mistral5WeightLoader(DirectWeightLoader):
             o_up=self.load_tensor(f"{prefix}.o_up.weight", dtype=torch.bfloat16, temporary=temporary),
         )
 
+    def _load_hf_exl3_gdp(self, mixer_prefix: str, *, temporary: bool = False) -> GDPWeights:
+        gdp = self.config.gdp
+        q_w = self.load_exl3_linear(f"{mixer_prefix}.q_proj", temporary=temporary)
+        k_w = self.load_exl3_linear(f"{mixer_prefix}.k_proj", temporary=temporary)
+        v_w = self.load_exl3_linear(f"{mixer_prefix}.v_proj", temporary=temporary)
+        g_w = self.load_exl3_linear(f"{mixer_prefix}.o_gate_proj", temporary=temporary)
+        wqkv_gate = GroupedLinearWeights(
+            parts=(q_w, k_w, v_w, g_w),
+            widths=(gdp.q_dim, gdp.k_dim, gdp.v_dim, gdp.output_dim),
+        )
+        w_decay_beta = self._load_cast_bf16_linear_group(
+            (f"{mixer_prefix}.decay_proj.weight", f"{mixer_prefix}.beta_proj.weight"),
+            temporary=temporary,
+        )
+        wo = self.load_exl3_linear(f"{mixer_prefix}.o_proj", temporary=temporary)
+        conv_raw = self.load_tensor(f"{mixer_prefix}.conv1d.weight", temporary=True)
+        if conv_raw.ndim == 3 and conv_raw.shape[1] == 1:
+            conv_raw = conv_raw.squeeze(1)
+        conv_bf16 = conv_raw.to(torch.bfloat16).contiguous()
+        conv1d = conv_bf16 if temporary else persistent_copy(conv_bf16)
+        if not temporary:
+            record_numeric_tensor(conv1d)
+        a_log = self._load_fp32_vector(f"{mixer_prefix}.A_log", temporary=temporary)
+        dt_bias = self._load_fp32_vector(f"{mixer_prefix}.dt_bias", temporary=temporary)
+        o_norm = self.load_tensor(f"{mixer_prefix}.o_norm.weight", temporary=temporary)
+        return GDPWeights(
+            wqkv_gate=wqkv_gate,
+            w_decay_beta=w_decay_beta,
+            wo=wo,
+            conv1d=conv1d,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            o_norm=o_norm,
+            q_dim=gdp.q_dim,
+            k_dim=gdp.k_dim,
+            v_dim=gdp.v_dim,
+            output_dim=gdp.output_dim,
+            local_heads=gdp.n_v_heads,
+        )
+
+    def _load_hf_exl3_sparse_mqa(
+        self,
+        mixer_prefix: str,
+        *,
+        has_indexer: bool,
+        dsa: DSAConfig,
+        temporary: bool = False,
+    ) -> SparseMQAWeights:
+        q_size = self.config.n_heads * self.config.head_dim
+        kv_size = self.config.n_kv_heads * self.config.head_dim
+        q_w = self.load_exl3_linear(f"{mixer_prefix}.q_proj", temporary=temporary)
+        k_w = self.load_exl3_linear(f"{mixer_prefix}.k_proj", temporary=temporary)
+        v_w = self.load_exl3_linear(f"{mixer_prefix}.v_proj", temporary=temporary)
+        qkv_proj = GroupedLinearWeights(parts=(q_w, k_w, v_w), widths=(q_size, kv_size, kv_size))
+        wo = self.load_exl3_linear(f"{mixer_prefix}.o_proj", temporary=temporary)
+        indexer: DSAIndexerWeights | None = None
+        if has_indexer:
+            q_norm_w, q_norm_b, k_norm_w, k_norm_b = self.load_tensors(
+                (
+                    f"{mixer_prefix}.indexer_q_input_norm.weight",
+                    f"{mixer_prefix}.indexer_q_input_norm.bias",
+                    f"{mixer_prefix}.indexer_k_norm.weight",
+                    f"{mixer_prefix}.indexer_k_norm.bias",
+                ),
+                temporary=temporary,
+            )
+            wq_b = self._load_cast_bf16_linear_group((f"{mixer_prefix}.indexer_wq_b.weight",), temporary=temporary)
+            wk_weights_proj = self._load_cast_bf16_linear_group(
+                (f"{mixer_prefix}.indexer_wk.weight", f"{mixer_prefix}.indexer_weights_proj.weight"),
+                temporary=temporary,
+            )
+            indexer = DSAIndexerWeights(
+                q_input_norm_weight=q_norm_w,
+                q_input_norm_bias=q_norm_b,
+                wq_b=wq_b,
+                wk_weights_proj=wk_weights_proj,
+                k_norm_weight=k_norm_w,
+                k_norm_bias=k_norm_b,
+                head_dim=dsa.head_dim,
+                n_heads=dsa.n_heads,
+            )
+        return SparseMQAWeights(
+            qkv_proj=qkv_proj,
+            wo=wo,
+            indexer=indexer,
+            q_size=q_size,
+            kv_size=kv_size,
+            local_q_heads=self.config.n_heads,
+        )
+
+    def _load_hf_exl3_latent_moe(
+        self,
+        ffn_prefix: str,
+        *,
+        with_wide_residual: bool,
+        with_shortcut: bool,
+        expert_ids: Sequence[int] | None = None,
+        temporary: bool = False,
+    ) -> LatentMoEWeights:
+        shortcut_read_logit = (
+            self._load_fp32_vector(f"{ffn_prefix}.shortcut_moe_reader.read_logit", temporary=temporary)
+            if (with_wide_residual and with_shortcut)
+            else None
+        )
+        shortcut_norm = (
+            self.load_tensor(f"{ffn_prefix}.shortcut_moe_pre_norm.weight", temporary=temporary)
+            if with_shortcut
+            else None
+        )
+        gate = self._load_cast_bf16_linear_group((f"{ffn_prefix}.gate.weight",), temporary=temporary)
+        router_biases = (
+            self.load_tensor(f"{ffn_prefix}.router_biases", temporary=temporary)
+            if self.config.moe.use_load_balancing_bias
+            else None
+        )
+        down_proj = self.load_exl3_linear(f"{ffn_prefix}.routed_expert_down_proj", temporary=temporary)
+        latent_norm = self.load_tensor(f"{ffn_prefix}.routed_expert_norm.weight", temporary=temporary)
+        up_proj = self.load_exl3_linear(f"{ffn_prefix}.routed_expert_up_proj", temporary=temporary)
+        shared = UngatedMLPWeights(
+            w1=self.load_exl3_linear(f"{ffn_prefix}.shared_w1", temporary=temporary),
+            w2=self.load_exl3_linear(f"{ffn_prefix}.shared_w2", temporary=temporary),
+        )
+        experts = self.load_exl3_routed_experts(ffn_prefix, expert_ids=expert_ids, temporary=temporary)
+        return LatentMoEWeights(
+            shortcut_read_logit=shortcut_read_logit,
+            shortcut_norm=shortcut_norm,
+            gate=gate,
+            router_biases=router_biases,
+            routed_expert_down_proj=down_proj,
+            routed_expert_norm=latent_norm,
+            routed_expert_up_proj=up_proj,
+            experts=experts,
+            shared_experts=shared,
+        )
+
+    def _load_hf_exl3_block(
+        self,
+        block_idx: int,
+        *,
+        expert_ids: Sequence[int] | None = None,
+        temporary: bool = False,
+    ) -> BlockWeights:
+        spec = self.config.blocks[block_idx]
+        bp = f"model.language_model.layers.{block_idx}"
+        attention_norm = self.load_tensor(f"{bp}.attention_norm.weight", temporary=temporary)
+        attention_conn = self.load_wide_residual(bp, "attention", temporary=temporary)
+        if spec.is_gdp:
+            mixer: GDPWeights | SparseMQAWeights = self._load_hf_exl3_gdp(f"{bp}.mixer", temporary=temporary)
+        else:
+            mixer = self._load_hf_exl3_sparse_mqa(
+                f"{bp}.mixer", has_indexer=spec.has_indexer, dsa=self.config.dsa, temporary=temporary
+            )
+        ffn_norm: torch.Tensor | None = None
+        ffn_conn: WideResidualWeights | None = None
+        ffn: UngatedMLPWeights | LatentMoEWeights | None = None
+        if spec.has_ffn:
+            ffn_norm = self.load_tensor(f"{bp}.ffn_norm.weight", temporary=temporary)
+            ffn_conn = self.load_wide_residual(bp, "ffn", temporary=temporary)
+            if spec.is_dense_ffn:
+                ffn = UngatedMLPWeights(
+                    w1=self.load_exl3_linear(f"{bp}.ffn.w1", temporary=temporary),
+                    w2=self.load_exl3_linear(f"{bp}.ffn.w2", temporary=temporary),
+                )
+            else:
+                ffn = self._load_hf_exl3_latent_moe(
+                    f"{bp}.ffn",
+                    with_wide_residual=True,
+                    with_shortcut=spec.has_shortcut_moe,
+                    expert_ids=expert_ids,
+                    temporary=temporary,
+                )
+        return BlockWeights(
+            spec=spec,
+            attention_norm=attention_norm,
+            attention_connection=attention_conn,
+            mixer=mixer,
+            ffn_norm=ffn_norm,
+            ffn_connection=ffn_conn,
+            ffn=ffn,
+        )
+
     def load_mtp(
         self,
         layer_idx: int = 0,
@@ -1442,6 +1835,44 @@ class Mistral5WeightLoader(DirectWeightLoader):
         mtp = self.config.mtp
         if not 0 <= layer_idx < mtp.n_layers:
             raise ValueError(f"MTP layer_idx {layer_idx} out of range [0, {mtp.n_layers})")
+        if self.config.is_hf_exl3:
+            norm_e = (
+                self.load_tensor("mtp.pre_fc_norm_embedding.weight", temporary=temporary)
+                if mtp.norm_strategy == "megatron"
+                else None
+            )
+            norm_h = (
+                self.load_tensor("mtp.pre_fc_norm_hidden.weight", temporary=temporary)
+                if mtp.norm_strategy == "megatron"
+                else None
+            )
+            linear = self.load_exl3_linear("mtp.fc", temporary=temporary)
+            norm = self.load_tensor("mtp.norm.weight", temporary=temporary)
+            lp = f"mtp.layers.{layer_idx}"
+            mtp_dsa = mtp.dsa if mtp.dsa is not None else self.config.dsa
+            attention_norm = self.load_tensor(f"{lp}.attention_norm.weight", temporary=temporary)
+            attention = self._load_hf_exl3_sparse_mqa(
+                f"{lp}.mixer", has_indexer=load_indexer, dsa=mtp_dsa, temporary=temporary
+            )
+            ffn_norm = self.load_tensor(f"{lp}.ffn_norm.weight", temporary=temporary)
+            ffn = self._load_hf_exl3_latent_moe(
+                f"{lp}.ffn",
+                with_wide_residual=False,
+                with_shortcut=mtp.shortcut_moe,
+                expert_ids=expert_ids,
+                temporary=temporary,
+            )
+            return MTPWeights(
+                norm_e=norm_e,
+                norm_h=norm_h,
+                linear=linear,
+                norm=norm,
+                attention_norm=attention_norm,
+                attention=attention,
+                ffn_norm=ffn_norm,
+                ffn=ffn,
+                draft_head=None,
+            )
         norm_e = (
             self.load_tensor("mtp_norm_e.weight", temporary=temporary)
             if mtp.norm_strategy == "megatron"

@@ -14,7 +14,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
-from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection, prepare_projection
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.triton import launch_triton, prepare_triton
 
@@ -275,11 +275,7 @@ class PreparedUngatedMLP:
         self._functional_layout: tuple[tuple[int, ...], tuple[int, ...], torch.dtype] | None = None
 
         def make_projection(x, weight, y, suffix, *, preencoded=None):
-            if isinstance(weight, torch.Tensor):
-                if preencoded is not None:
-                    raise ValueError(f"{name}{suffix}: unquantized projection does not accept pre-encoded MXFP8 input")
-                return UnquantizedProjection(x, weight, y, session=session, name=name + suffix)
-            return QuantizedProjection(
+            return prepare_projection(
                 x,
                 weight,
                 y,

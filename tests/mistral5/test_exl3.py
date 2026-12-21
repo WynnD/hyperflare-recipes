@@ -1,0 +1,680 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU unit and contract tests for Mistral 5 EXL3 MUL1 checkpoints and shared EXL3 components."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import json
+import struct
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from hyperflare_recipes.components.exl3 import (
+    EXL3_MUL1_SENTINEL,
+    EXL3EmbeddingWeight,
+    EXL3TrellisWeight,
+    PreparedEXL3Embedding,
+    TrellisProjection,
+    _EXL3MoEStreamPool,
+    _TrellisStreamPool,
+    _session_state,
+    exl3_bits_from_trellis,
+    is_exl3_quantization,
+    release_exl3_session_state,
+    validate_mul1_sentinel,
+)
+from hyperflare_recipes.components.fp8_indexer import uses_software_fp8
+from hyperflare_recipes.components.linear import prepare_projection
+from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from hyperflare_recipes.recipes import resolve
+from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
+from hyperflare_recipes.recipes.mistral5.exl3 import estimate_mistral5_exl3_bytes
+from hyperflare_recipes.recipes.mistral5.recipe import (
+    RECIPE,
+    DraftQuantizationParameters,
+    GDPQuantizationParameters,
+    Mistral5Exl3Checkpoint,
+    Mistral5Parameters,
+    _inspect_exl3_replacement,
+    _is_exl3_checkpoint,
+)
+from ignition import planning
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext
+
+
+def _sample_hf_nemochonk_config(*, quant_method: str | None = "exl3", include_mtp: bool = True) -> dict:
+    text: dict = {
+        "hidden_size": 3072,
+        "intermediate_size": 12288,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 1,
+        "head_dim": 256,
+        "rms_norm_eps": 1e-5,
+        "vocab_size": 262144,
+        "tie_word_embeddings": False,
+        "max_position_embeddings": 1048576,
+        "hybrid_layer_pattern": "M-M*E",
+        "ffn_type": "squared_relu",
+        "squared_relu_tanh_clamp_scale": 16.0,
+        "unemb_logits_in_fp32": True,
+        "gdp_n_qk_heads": 24,
+        "gdp_n_v_heads": 24,
+        "gdp_qk_head_dim": 128,
+        "gdp_v_head_dim": 64,
+        "gdp_conv_kernel_size": 4,
+        "gdp_num_householder": 3,
+        "dsa_topk": 2048,
+        "dsa_n_heads": 4,
+        "dsa_head_dim": 128,
+        "dsa_norm_eps": 1e-6,
+        "moe_num_experts": 512,
+        "moe_num_experts_per_tok": 10,
+        "moe_routed_scale": 3.16,
+        "moe_expert_hidden_dim": 4096,
+        "moe_num_shared_experts": 1,
+        "moe_expert_latent_dim": 768,
+        "moe_expert_latent_rms_norm": True,
+        "moe_shortcut_pos1": True,
+        "moe_router_bias_space": "score",
+        "wide_residual_num_streams": 3,
+        "wide_residual_max_forget": 0.1,
+    }
+    if include_mtp:
+        text.update(
+            {
+                "mtp_num_hidden_layers": 1,
+                "mtp_depth": 3,
+                "mtp_norm_strategy": "megatron",
+                "mtp_is_moe": True,
+                "mtp_shortcut_moe": True,
+                "mtp_dsa_topk": 2048,
+                "mtp_dsa_n_heads": 4,
+                "mtp_dsa_head_dim": 128,
+                "mtp_dsa_norm_eps": 1e-6,
+            }
+        )
+    raw: dict = {
+        "architectures": ["NemoChonkForConditionalGeneration"],
+        "model_type": "nemochonk",
+        "spatial_merge_size": 2,
+        "text_config": text,
+        "vision_config": {
+            "num_hidden_layers": 30,
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+        },
+    }
+    if quant_method is not None:
+        raw["quantization_config"] = {
+            "quant_method": quant_method,
+            "codebook": "mul1",
+            "bits": 1.78,
+            "mtp_bits": 2,
+            "vision_bits": 6,
+        }
+    return raw
+
+
+def _write_safetensors_header(path: Path, tensors: dict[str, tuple[str, list[int]]]) -> None:
+    header: dict[str, dict] = {}
+    offset = 0
+    sizes = {"I16": 2, "I32": 4, "F16": 2, "BF16": 2, "F32": 4}
+    for name, (dtype, shape) in tensors.items():
+        numel = 1
+        for d in shape:
+            numel *= d
+        nbytes = numel * sizes[dtype]
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + nbytes]}
+        offset += nbytes
+    header_bytes = json.dumps(header).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + b"\x00" * offset)
+
+
+def _gpu(index: int, *, capability: tuple[int, int], gib: int = 24) -> planning.Gpu:
+    total = gib << 30
+    return planning.Gpu(
+        index=index,
+        name=f"Synthetic SM{capability[0]}{capability[1]}",
+        uuid=f"GPU-{index}",
+        total_bytes=total,
+        free_bytes=total - (512 << 20),
+        capability=capability,
+    )
+
+
+def test_exl3_bitrate_and_sentinel_validation():
+    assert exl3_bits_from_trellis((4, 8, 24)) == 1.5
+    assert exl3_bits_from_trellis((4, 8, 32)) == 2
+    assert exl3_bits_from_trellis((4, 8, 40)) == 2.5
+    assert exl3_bits_from_trellis((4, 8, 64)) == 4
+    with pytest.raises(ValueError, match="expected 3D EXL3 trellis shape"):
+        exl3_bits_from_trellis((4, 32))
+    with pytest.raises(ValueError, match="unsupported EXL3 MUL1 bitrate"):
+        exl3_bits_from_trellis((4, 8, 128))
+
+    validate_mul1_sentinel(EXL3_MUL1_SENTINEL, name="unsigned")
+    validate_mul1_sentinel(-2082680531, name="signed_i32")
+    validate_mul1_sentinel(torch.tensor(-2082680531, dtype=torch.int32), name="tensor_i32")
+    with pytest.raises(ValueError, match="expected EXL3 MUL1 sentinel"):
+        validate_mul1_sentinel(0xDEADBEEF, name="wrong")
+    with pytest.raises(TypeError, match="invalid .mul1 sentinel type"):
+        validate_mul1_sentinel(True, name="bool")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="expected scalar .mul1 sentinel"):
+        validate_mul1_sentinel(torch.zeros((2,), dtype=torch.int32), name="vec")
+
+    assert is_exl3_quantization({"quant_method": "exl3"})
+    assert is_exl3_quantization({"quant_method": "EXL3"})
+    assert not is_exl3_quantization({"quant_method": "fp8"})
+    assert not is_exl3_quantization(None)
+
+
+def test_from_hf_dict_parses_and_enforces_validation_parity():
+    raw = _sample_hf_nemochonk_config()
+    cfg = Mistral5Config.from_hf_dict(raw)
+    assert cfg.is_hf_exl3 is True
+    assert cfg.dsa.fp8_kv_cache is True
+    assert cfg.mtp is not None and cfg.mtp.dsa is not None and cfg.mtp.dsa.fp8_kv_cache is False
+    assert cfg.vision is None
+    assert cfg.n_layers == 5 and len(cfg.blocks) == 3
+
+    for field, value, match in (
+        ("tie_word_embeddings", True, "tied_embeddings=True is not supported"),
+        ("ffn_type", "swiglu", "Unsupported Mistral 5 ffn_type"),
+        ("moe_router_bias_space", "invalid", "Unsupported Mistral 5 MoE router_bias_space"),
+        ("moe_num_experts_per_tok", 513, "exceeds num_experts"),
+        ("gdp_n_v_heads", 12, "equal QK and V heads"),
+        ("num_key_value_heads", 2, "requires n_kv_heads=1"),
+    ):
+        bad = _sample_hf_nemochonk_config()
+        bad["text_config"][field] = value
+        with pytest.raises(ValueError, match=match):
+            Mistral5Config.from_hf_dict(bad)
+
+
+def test_estimate_mistral5_exl3_bytes_local_and_metadata_only(tmp_path):
+    # 1. Local shards present: exact header scan skipping .mul1 sentinels.
+    local_dir = tmp_path / "local_exl3"
+    local_dir.mkdir()
+    (local_dir / "config.json").write_text(json.dumps(_sample_hf_nemochonk_config()), encoding="utf-8")
+    _write_safetensors_header(
+        local_dir / "model-00001-of-00001.safetensors",
+        {
+            "model.language_model.embed_tokens.trellis": ("I16", [16, 65]),
+            "lm_head.trellis": ("I16", [4, 4, 32]),
+            "lm_head.mul1": ("I32", []),
+            "mtp.fc.trellis": ("I16", [4, 4, 32]),
+            "mtp.fc.mul1": ("I32", []),
+            "model.vision_tower.patch.weight": ("BF16", [8, 8]),
+        },
+    )
+    (local_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 999_999},
+                "weight_map": {
+                    "model.language_model.embed_tokens.trellis": "model-00001-of-00001.safetensors",
+                    "lm_head.trellis": "model-00001-of-00001.safetensors",
+                    "lm_head.mul1": "model-00001-of-00001.safetensors",
+                    "mtp.fc.trellis": "model-00001-of-00001.safetensors",
+                    "mtp.fc.mul1": "model-00001-of-00001.safetensors",
+                    "model.vision_tower.patch.weight": "model-00001-of-00001.safetensors",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    est = estimate_mistral5_exl3_bytes(local_dir)
+    assert est.backbone_bytes == 16 * 65 * 2 + 4 * 4 * 32 * 2
+    assert est.draft_bytes == 4 * 4 * 32 * 2
+    assert est.vision_bytes == 8 * 8 * 2
+    assert est.total_stored_bytes == est.backbone_bytes + est.draft_bytes + est.vision_bytes + 8
+    assert est.device_bytes == est.backbone_bytes + est.draft_bytes
+
+    # 2. Metadata-only Hub resolution: no .safetensors files on disk.
+    hub_dir = tmp_path / "hub_metadata_only"
+    hub_dir.mkdir()
+    raw = _sample_hf_nemochonk_config()
+    (hub_dir / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+    total_size = 24_118_073_878
+    (hub_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": total_size},
+                "weight_map": {
+                    "model.language_model.embed_tokens.trellis": "model-00001-of-00004.safetensors",
+                    "mtp.fc.trellis": "model-00004-of-00004.safetensors",
+                    "model.vision_tower.patch.weight": "model-00004-of-00004.safetensors",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    est_hub = estimate_mistral5_exl3_bytes(hub_dir, raw_config=raw)
+    assert est_hub.total_stored_bytes == total_size
+    assert est_hub.vision_bytes > 0
+    assert est_hub.draft_bytes > 0
+    assert est_hub.backbone_bytes > 0
+    assert est_hub.backbone_bytes + est_hub.draft_bytes + est_hub.vision_bytes == total_size
+    assert 0 <= est_hub.draft_bytes <= est_hub.device_bytes <= est_hub.total_stored_bytes
+
+
+def test_exl3_replacement_resolution_vision_downgrade_and_flag_rejection(tmp_path):
+    ckpt_dir = tmp_path / "nemochonk-exl3"
+    ckpt_dir.mkdir()
+    raw = _sample_hf_nemochonk_config()
+    (ckpt_dir / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+    (ckpt_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 24_118_073_878},
+                "weight_map": {
+                    "model.language_model.embed_tokens.trellis": "shard-0.safetensors",
+                    "mtp.fc.trellis": "shard-0.safetensors",
+                    "model.vision_tower.patch.weight": "shard-0.safetensors",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    model = resolve(str(ckpt_dir))
+    assert model.recipe is RECIPE
+    assert isinstance(model.checkpoint, Mistral5Exl3Checkpoint)
+    assert _is_exl3_checkpoint(model.checkpoint)
+    assert model.recipe.checkpoint_tensor_parallel(model.checkpoint) == (1,)
+    # Vision is disabled for EXL3 until multimodal vision loading lands (#605).
+    assert model.checkpoint.ranks[1].vision_bytes == 0
+    assert model.checkpoint.ranks[1].vision_slot_bytes == 0
+    assert model.checkpoint.plain_ranks[1].vision_bytes == 0
+
+    ctx = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=model.checkpoint,
+        root=RECIPE.parameters,
+        defaults=RECIPE.parameters,
+        world_size=1,
+        gpus=(_gpu(0, capability=(8, 6), gib=24),),
+    )
+    resolved_params = RECIPE.parameters.resolve(SimpleNamespace(), None, "nemochonk-exl3", ctx)
+    assert resolved_params.vision is not None and resolved_params.vision.language_model_only is True
+    assert resolved_params.vision.image_concurrency is None
+
+    with pytest.raises(UsageError, match="vision tower is not present"):
+        RECIPE.parameters.resolve(
+            SimpleNamespace(image_concurrency=2),
+            None,
+            "nemochonk-exl3",
+            ctx,
+        )
+
+    # Unsupported EXL3 flags fail closed in validate() and do not alter adjust_weights_bytes().
+    base_weights = RECIPE.weights_bytes(model.checkpoint, 1, RECIPE.parameters)
+    bad_gdp = replace(
+        RECIPE.parameters,
+        gdp_quantization=GDPQuantizationParameters(gdp_quantization="mxfp8"),
+    )
+    with pytest.raises(UsageError, match="--gdp-quantization is not supported for Mistral 5 EXL3"):
+        bad_gdp.validate(replace(ctx, root=bad_gdp))
+    assert RECIPE.weights_bytes(model.checkpoint, 1, bad_gdp) == base_weights
+
+    bad_draft = replace(
+        RECIPE.parameters,
+        draft_quantization=DraftQuantizationParameters(
+            draft_head_quantization="nvfp4",
+            draft_head_choices=("nvfp4", "mxfp8"),
+        ),
+    )
+    with pytest.raises(UsageError, match="--draft-head-quantization is not supported for Mistral 5 EXL3"):
+        bad_draft.validate(replace(ctx, root=bad_draft))
+    assert RECIPE.weights_bytes(model.checkpoint, 1, bad_draft) == base_weights
+
+    bad_offload = replace(
+        RECIPE.parameters,
+        tiered_moe_offload=replace(RECIPE.parameters.tiered_moe_offload, enabled=True),
+    )
+    with pytest.raises(UsageError, match="--enable-offload is not supported for Mistral 5 EXL3"):
+        bad_offload.validate(replace(ctx, root=bad_offload))
+    assert RECIPE.weights_bytes(model.checkpoint, 1, bad_offload) == base_weights
+
+    # Non-EXL3 HF checkpoint must not receive Mistral5Exl3Checkpoint or 384 MiB headroom cap.
+    plain_dir = tmp_path / "nemochonk-plain"
+    plain_dir.mkdir()
+    (plain_dir / "config.json").write_text(
+        json.dumps(_sample_hf_nemochonk_config(quant_method=None)), encoding="utf-8"
+    )
+    (plain_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 58 << 30}}), encoding="utf-8"
+    )
+    plain_model = resolve(str(plain_dir))
+    assert not _is_exl3_checkpoint(plain_model.checkpoint)
+    assert _inspect_exl3_replacement(plain_dir, plain_model.checkpoint) is None
+
+    exl3_headroom = RECIPE.parameters.adjust_headroom_bytes(2 << 30, ctx)
+    plain_ctx = replace(ctx, checkpoint=plain_model.checkpoint)
+    plain_headroom = RECIPE.parameters.adjust_headroom_bytes(2 << 30, plain_ctx)
+    assert exl3_headroom == (384 << 20)
+    assert plain_headroom == (2 << 30)
+
+
+def test_ampere_admission_rejects_mxfp4_and_allows_exl3(tmp_path):
+    sm86 = (_gpu(0, capability=(8, 6), gib=24),)
+    sm80 = (_gpu(0, capability=(8, 0), gib=80),)
+
+    # Official MXFP4 checkpoints must fail closed on Ampere GPUs.
+    for alias in ("nemochonk-nano", "mistral5", "nemochonk-flash", "mistral5-flash"):
+        ckpt = resolve(alias).checkpoint
+        for gpus in (sm86, sm80):
+            ctx = ParameterContext(
+                recipe=RECIPE,
+                checkpoint=ckpt,
+                root=RECIPE.parameters,
+                defaults=RECIPE.parameters,
+                world_size=1,
+                gpus=gpus,
+            )
+            with pytest.raises(UsageError, match="only supported for EXL3 checkpoints"):
+                RECIPE.parameters.validate(ctx)
+            with pytest.raises(UsageError, match="only supported for EXL3 checkpoints"):
+                RECIPE.parameters.filter_world_sizes((1,), ctx)
+
+    # EXL3 checkpoint is permitted on SM80/SM86 (and plans cleanly when ignition supports SM80/SM86).
+    ckpt_dir = tmp_path / "exl3-plan"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(json.dumps(_sample_hf_nemochonk_config()), encoding="utf-8")
+    (ckpt_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 21 << 30},
+                "weight_map": {
+                    "model.language_model.embed_tokens.trellis": "s0.safetensors",
+                    "mtp.fc.trellis": "s0.safetensors",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    exl3_model = resolve(str(ckpt_dir))
+    exl3_ctx = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=exl3_model.checkpoint,
+        root=RECIPE.parameters,
+        defaults=RECIPE.parameters,
+        world_size=1,
+        gpus=sm86,
+    )
+    RECIPE.parameters.validate(exl3_ctx)
+    assert RECIPE.parameters.filter_world_sizes((1,), exl3_ctx) == (1,)
+    if (8, 6) in planning.ENGINE_CAPABILITIES:
+        exl3_params = replace(RECIPE.parameters, max_concurrency=2, prefill_chunk=1024)
+        plan = planning.plan(RECIPE, exl3_model.checkpoint, sm86, parameters=exl3_params)
+        assert plan.world_size == 1
+
+
+def test_session_scoped_stream_locks_disjoint_and_released_on_teardown():
+    class _FakeSession:
+        pass
+
+    s1 = _FakeSession()
+    s2 = _FakeSession()
+    ws_main = object()
+    ws_moe = object()
+    dev = torch.device("cpu")
+
+    state1 = _session_state(s1)
+    locks_main = state1.stream_locks(dev, ws_main)
+    locks_moe = state1.stream_locks(dev, ws_moe)
+    locks_none = state1.stream_locks(dev, None)
+    assert locks_main is state1.stream_locks(dev, ws_main)
+    assert locks_main is not locks_moe
+    assert locks_main is not locks_none
+    assert locks_moe is not locks_none
+    assert locks_main.data_ptr() != locks_moe.data_ptr()
+
+    # Different sessions do not share lock buffers or helper dictionaries.
+    state2 = _session_state(s2)
+    assert state2.stream_locks(dev, ws_main) is not locks_main
+
+    release_exl3_session_state(s1)
+    # After release, requesting state creates a fresh empty state rather than returning old buffers.
+    assert _session_state(s1).stream_locks(dev, ws_main) is not locks_main
+    release_exl3_session_state(s1)
+    release_exl3_session_state(s2)
+
+
+def test_moe_stream_pool_sizes_c_tmp_for_prefill4096(monkeypatch):
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(multi_processor_count=82),
+    )
+    locks = torch.zeros((16,), dtype=torch.int32)
+    pool = _EXL3MoEStreamPool(torch.device("cpu"), locks=locks)
+
+    blocks_1024 = pool.reserve(tk=1024 * 10, hidden=768, inter=4096, num_experts=512, moe_block_size=16)
+    pool.ensure_allocated()
+    assert blocks_1024 * 16 == 17936
+    assert pool.c_tmp is not None and pool.c_tmp.numel() > 0
+
+    blocks_4096 = pool.reserve(tk=4096 * 10, hidden=768, inter=4096, num_experts=512, moe_block_size=16)
+    pool.ensure_allocated()
+    assert blocks_4096 * 16 == 48656
+    assert pool.packed_route_indices is not None and pool.packed_route_indices.numel() >= 48656
+    assert pool.block_expert_ids is not None and pool.block_expert_ids.numel() >= blocks_4096
+    assert pool.c_tmp is not None and pool.c_tmp.numel() > 0
+
+
+def test_trellis_projection_staging_predicate_and_dtype_contract(monkeypatch):
+    class _FakeSession:
+        pass
+
+    @dataclass(frozen=True)
+    class _FakePreparedWeight:
+        workspace: torch.Tensor
+        global_scale: torch.Tensor
+
+    class _FakePlan:
+        def request(self, **_kwargs):
+            return object()
+
+    captured_runs: list[dict] = []
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(multi_processor_count=82),
+    )
+    import b12x.gemm.trellis_linear as tl_mod
+    import hyperflare_recipes.components.exl3 as exl3_mod
+
+    monkeypatch.setattr(
+        tl_mod,
+        "prepare_weight",
+        lambda *_a, **_kw: _FakePreparedWeight(
+            workspace=torch.zeros((4,), dtype=torch.int32),
+            global_scale=torch.ones((1,), dtype=torch.float32),
+        ),
+    )
+    monkeypatch.setattr(tl_mod, "query_from_weight", lambda *_a, **_kw: object())
+    monkeypatch.setattr(tl_mod, "plan", lambda *_a, **_kw: _FakePlan())
+    monkeypatch.setattr(
+        tl_mod,
+        "run",
+        lambda x, *, output, **_kw: (captured_runs.append({"in_dtype": x.dtype, "out_dtype": output.dtype}), output)[1],
+    )
+    monkeypatch.setattr(exl3_mod, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(exl3_mod, "register_finalizer", lambda *_a, **_kw: None)
+    import sys
+
+    hadamard_mod = SimpleNamespace(had_r_128=lambda *a, **kw: None)
+    monkeypatch.setitem(sys.modules, "b12x._lib.hadamard", hadamard_mod)
+
+    session = _FakeSession()
+    weight = EXL3TrellisWeight(
+        trellis=torch.zeros((2, 2, 32), dtype=torch.int16),
+        suh=torch.ones((32,), dtype=torch.float16),
+        svh=torch.ones((32,), dtype=torch.float16),
+        bits=2,
+        in_features=32,
+        out_features=32,
+    )
+    # FP16 source with contiguous BF16 output must reserve FP16 staging (unified predicate).
+    src = torch.zeros((4, 32), dtype=torch.float16)
+    out = torch.zeros((4, 32), dtype=torch.bfloat16)
+    proj = TrellisProjection(src, weight, out, session=session, name="test.fp16_to_bf16")
+    assert proj._needs_staging is True
+    proj._finalize()
+    assert proj._staging is not None and proj._staging.dtype == torch.float16
+    res = proj(src)
+    assert res is out
+    assert captured_runs[-1] == {"in_dtype": torch.float16, "out_dtype": torch.float16}
+    release_exl3_session_state(session)
+
+
+def test_prepared_exl3_embedding_dispatches_num_rows_dynamically(monkeypatch):
+    class _FakeSession:
+        pass
+
+    import hyperflare_recipes.components.exl3 as exl3_mod
+
+    compiled_flags: list[bool] = []
+    launched: list[tuple[bool, object, torch.Tensor]] = []
+
+    def _fake_prepare(_kernel, _args, _grid, **opts):
+        flag = bool(opts["HAS_NUM_ROWS"])
+        compiled_flags.append(flag)
+        return SimpleNamespace(compiled=f"compiled_{flag}")
+
+    def _fake_launch(_kernel, compiled, args, _grid, **opts):
+        launched.append((bool(opts["HAS_NUM_ROWS"]), compiled, args[3]))
+
+    monkeypatch.setattr(exl3_mod, "prepare_triton", _fake_prepare)
+    monkeypatch.setattr(exl3_mod, "launch_triton", _fake_launch)
+
+    session = _FakeSession()
+    weight = EXL3EmbeddingWeight(
+        trellis=torch.zeros((16, 65), dtype=torch.int16),
+        signs=torch.ones((1, 256), dtype=torch.float16),
+        vocab_size=16,
+        hidden_size=256,
+    )
+    ids = torch.zeros((4,), dtype=torch.int64)
+    out = torch.zeros((4, 256), dtype=torch.bfloat16)
+    live = torch.tensor([2], dtype=torch.int32)
+
+    emb = PreparedEXL3Embedding(weight, ids, out, session=session, name="embed", num_rows=live)
+    assert compiled_flags == [False, True]
+
+    # Bound call with num_rows uses HAS_NUM_ROWS=True and live tensor.
+    emb()
+    assert launched[-1][0] is True and launched[-1][1] == "compiled_True" and launched[-1][2] is live
+
+    # functional(dynamic_inputs=True) clears num_rows -> calling without num_rows uses HAS_NUM_ROWS=False.
+    emb.functional(session=session, dynamic_inputs=True)
+    emb(ids)
+    assert launched[-1][0] is False and launched[-1][1] == "compiled_False"
+
+    # Passing num_rows at runtime uses HAS_NUM_ROWS=True and the supplied tensor.
+    emb(ids, num_rows=live)
+    assert launched[-1][0] is True and launched[-1][1] == "compiled_True" and launched[-1][2] is live
+    release_exl3_session_state(session)
+
+
+def test_shared_component_dispatch_and_no_reverse_recipe_imports():
+    weight = EXL3TrellisWeight(
+        trellis=torch.zeros((2, 2, 32), dtype=torch.int16),
+        suh=torch.ones((32,), dtype=torch.float16),
+        svh=torch.ones((32,), dtype=torch.float16),
+        bits=2,
+        in_features=32,
+        out_features=32,
+    )
+    src = torch.zeros((4, 32), dtype=torch.bfloat16)
+    out = torch.zeros((4, 32), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="requires a blockscaled QuantizedProjection"):
+        prepare_projection(src, weight, out, session=object(), name="p", workspace=None, source_activation="silu")
+    with pytest.raises(ValueError, match="bias is not supported"):
+        prepare_projection(src, weight, out, session=object(), name="p", workspace=None, bias=torch.zeros(32))
+    with pytest.raises(ValueError, match="encoded requires a blockscaled QuantizedProjection"):
+        prepare_projection(src, weight, out, session=object(), name="p", workspace=None, encoded=object())
+    with pytest.raises(ValueError, match="plan_override is not supported for EXL3TrellisWeight"):
+        PreparedVocabularyProjection(
+            src,
+            weight,
+            out,
+            out,
+            runtime=None,
+            session=object(),
+            coordinator=None,
+            name="lm_head",
+            plan_override=object(),
+        )
+    assert uses_software_fp8(torch.device("cpu")) is False
+
+    # Enforce Principle 3 layering: shared components never import from recipes/.
+    root = Path(__file__).resolve().parents[2]
+    for rel in (
+        "hyperflare_recipes/components/exl3.py",
+        "hyperflare_recipes/components/embedding.py",
+        "hyperflare_recipes/components/linear.py",
+        "hyperflare_recipes/components/vocabulary.py",
+        "hyperflare_recipes/components/fp8_indexer.py",
+    ):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert "hyperflare_recipes.recipes" not in text, f"reverse import in {rel}"
+        assert "_glm_pool_kernels" not in text, f"private b12x import in {rel}"
+
+
+def test_load_exl3_routed_experts_rejects_empty_ids_and_validates_all_sentinels():
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.mistral5.weights import Mistral5WeightLoader
+
+    raw = _sample_hf_nemochonk_config()
+    raw["text_config"]["moe_num_experts"] = 2
+    raw["text_config"]["moe_num_experts_per_tok"] = 1
+    raw["text_config"]["moe_expert_latent_dim"] = 16
+    raw["text_config"]["moe_expert_hidden_dim"] = 32
+    cfg = Mistral5Config.from_hf_dict(raw)
+
+    loader = object.__new__(Mistral5WeightLoader)
+    loader.config = cfg
+    loader.shard = TensorParallelShard(rank=0, world_size=1)
+    loader.device = torch.device("cpu")
+    loader._session = SimpleNamespace(flush=lambda: None)
+    loader._display = None
+
+    def _make_sources(bad_expert1: bool) -> dict[str, torch.Tensor]:
+        src: dict[str, torch.Tensor] = {}
+        good_mul1 = torch.tensor(EXL3_MUL1_SENTINEL, dtype=torch.int64).to(torch.int32)
+        bad_mul1 = torch.tensor(0x12345678, dtype=torch.int32)
+        for e in (0, 1):
+            p = f"layer.experts.{e}"
+            src[f"{p}.w1.trellis"] = torch.zeros((1, 2, 32), dtype=torch.int16)
+            src[f"{p}.w1.suh"] = torch.ones((16,), dtype=torch.float16)
+            src[f"{p}.w1.svh"] = torch.ones((32,), dtype=torch.float16)
+            src[f"{p}.w1.mul1"] = bad_mul1 if (bad_expert1 and e == 1) else good_mul1
+            src[f"{p}.w2.trellis"] = torch.zeros((2, 1, 32), dtype=torch.int16)
+            src[f"{p}.w2.suh"] = torch.ones((32,), dtype=torch.float16)
+            src[f"{p}.w2.svh"] = torch.ones((16,), dtype=torch.float16)
+            src[f"{p}.w2.mul1"] = good_mul1
+        return src
+
+    def _fake_copy(dst, src, *, numeric=True):
+        del numeric
+        dst.copy_(src)
+
+    loader._copy = _fake_copy
+    loader._sources = _make_sources(bad_expert1=False)
+    with pytest.raises(ValueError, match="at least one expert id"):
+        loader.load_exl3_routed_experts("layer", expert_ids=(), temporary=True)
+
+    loaded = loader.load_exl3_routed_experts("layer", expert_ids=(0, 1), temporary=True)
+    assert loaded.num_experts == 2 and loaded.w1_bits == 2 and loaded.w2_bits == 2
+
+    loader._sources = _make_sources(bad_expert1=True)
+    with pytest.raises(ValueError, match="layer.experts.1.w1.mul1: expected EXL3 MUL1 sentinel"):
+        loader.load_exl3_routed_experts("layer", expert_ids=(0, 1), temporary=True)
