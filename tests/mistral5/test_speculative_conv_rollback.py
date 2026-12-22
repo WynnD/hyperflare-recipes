@@ -264,6 +264,34 @@ def test_conv_speculative_state_tail_only_shape_validation_and_grid_cpu(monkeypa
     assert tail.snapshot.shape == (4, 8, 1, 512)
     assert full.snapshot.nbytes == 3 * tail.snapshot.nbytes
 
+    # External shared snapshot views work with tail_only=True and reject mismatched shapes.
+    shared_h0 = torch.zeros((4, 8, 1, 512), dtype=torch.bfloat16)
+    tail_view = ConvSpeculativeState(
+        num_layers=4,
+        max_seqs=4,
+        conv_dim=512,
+        device="cpu",
+        max_width=4,
+        null_state_index=0,
+        allocate_verify_inputs=False,
+        snapshot=shared_h0[:, :4],
+        tail_only=True,
+    )
+    assert tail_view.snapshot.data_ptr() == shared_h0.data_ptr()
+    assert tail_view.snapshot.shape == (4, 4, 1, 512)
+    with pytest.raises(ValueError, match="snapshot must be BF16"):
+        ConvSpeculativeState(
+            num_layers=4,
+            max_seqs=4,
+            conv_dim=512,
+            device="cpu",
+            max_width=4,
+            null_state_index=0,
+            allocate_verify_inputs=False,
+            snapshot=torch.zeros((4, 4, 3, 512), dtype=torch.bfloat16),
+            tail_only=True,
+        )
+
     # tail_only=True rejects non-speculative 3-column conv_state caches.
     narrow_conv = [torch.zeros((4, 512, 3), dtype=torch.bfloat16) for _ in range(4)]
     with pytest.raises(ValueError, match="tail_only=True requires conv_state cols"):
@@ -852,6 +880,198 @@ def test_speculative_round_uses_state_slot_ids_for_is_fresh_rollback_and_overlap
     overlap_round.close()
     assert snap_task.closed and commit_task.closed
     assert overlap_round.snapshot_task is None and overlap_round.commit_task is None
+
+
+def test_mixed_speculative_round_uses_state_slot_ids_and_batch_limit_cpu(monkeypatch) -> None:
+    """PreparedMixedSpeculativeRound passes decode_gdp.state_slot_ids and batch_limit=batch to conv rollback."""
+    from hyperflare_recipes.recipes.mistral5 import mixed as m5_mixed
+    from hyperflare_recipes.recipes.mistral5.gdp import GDPMetadata, MixedGDPPacking
+
+    BatchInputs = m5_bootstrap.BatchInputs
+    device = torch.device("cpu")
+    b, w, prefill, dim, vocab, slots, blocks = 3, 2, 4, 16, 32, 4, 4
+    tokens = prefill + (b - 1) * w
+
+    requests = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=slots)
+    inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots, mixed=True)
+    draft_tables = torch.full_like(inputs.page_tables, -1)
+
+    # Row 0: prompt lane (slot 0, before=0, state_row=1).
+    # Row 1: fresh decode lane (slot 1, before=0, state_row=2).
+    # Row 2: continuing decode lane (slot 2, before=5, state_row=3).
+    for slot_id, consumed, state_row in ((0, 0, 1), (1, 0, 2), (2, 5, 3)):
+        requests.status[slot_id] = RUNNING
+        requests.generation[slot_id] = 1
+        requests.consumed_tokens[slot_id] = consumed
+        requests.pending_token[slot_id] = 10 + slot_id
+        inputs.request_state_rows[slot_id, 0] = state_row
+        inputs.page_tables[slot_id, 0] = slot_id
+        draft_tables[slot_id, 0] = slot_id
+
+    inputs.live_rows.fill_(3)
+    assert inputs.prefill_row is not None
+    inputs.prefill_row.fill_(0)
+    inputs.row_slot_ids[:3] = torch.tensor([0, 1, 2], dtype=torch.int32)
+    inputs.row_generations[:3] = torch.tensor([1, 1, 1], dtype=torch.int64)
+    inputs.query_lengths[:3] = torch.tensor([prefill, w, w], dtype=torch.int32)
+
+    prompt_inputs = BatchInputs.allocate(prefill, blocks, device, capacity=1)
+    decode_inputs = BatchInputs.allocate(b * w, blocks, device, capacity=b)
+    prompt_gdp = GDPMetadata.allocate(1, device)
+    decode_gdp = GDPMetadata.allocate(b, device)
+    packing = MixedGDPPacking.allocate(prefill, b * w, tokens, device)
+    mixed_meta = Mistral5Metadata.allocate(tokens, b, blocks, device, logit_rows=b * w + 1)
+
+    events: list[tuple[str, dict[str, object]]] = []
+
+    class _FakeConvState:
+        def __init__(self) -> None:
+            self.snapshot = torch.zeros((2, 8, 1, 8), dtype=torch.bfloat16, device=device)
+
+        def snapshot_history(self, source_state_indices, num_seqs, *, batch_limit=None) -> None:
+            events.append(
+                (
+                    "snapshot",
+                    {
+                        "source": source_state_indices.tolist(),
+                        "num_seqs": num_seqs.tolist(),
+                        "batch_limit": batch_limit,
+                    },
+                )
+            )
+
+        def rollback_speculative_tail(
+            self,
+            source_state_indices,
+            accepted_lens,
+            num_seqs,
+            *,
+            final_state_indices=None,
+            batch_limit=None,
+        ) -> None:
+            events.append(
+                (
+                    "rollback",
+                    {
+                        "source": source_state_indices.tolist(),
+                        "final": None if final_state_indices is None else final_state_indices.tolist(),
+                        "accepted": accepted_lens.tolist(),
+                        "num_seqs": num_seqs.tolist(),
+                        "batch_limit": batch_limit,
+                    },
+                )
+            )
+
+    monkeypatch.setattr(m5_mixed, "gather_rows", lambda src, idx, dst: dst.zero_())
+    monkeypatch.setattr(m5_mixed, "save_hidden", lambda *a, **kw: None)
+    monkeypatch.setattr(m5_mixed, "launch_triton", lambda *a, **kw: None)
+
+    round_op = m5_mixed.PreparedMixedSpeculativeRound.__new__(m5_mixed.PreparedMixedSpeculativeRound)
+    round_op.ctx = SimpleNamespace(
+        inputs=inputs,
+        requests=requests,
+        pool=SimpleNamespace(
+            memory_capacity=torch.tensor([8, 8], dtype=torch.int64),
+            last_hidden=torch.zeros((8, dim), dtype=torch.bfloat16, device=device),
+        ),
+        weights=SimpleNamespace(config=SimpleNamespace(dim=dim), shard=TensorParallelShard(0, 1)),
+        page_tokens=PAGE_TOKENS,
+        draft_tables=draft_tables,
+        draft_generation=torch.zeros((slots,), dtype=torch.int64, device=device),
+        draft_offset=torch.zeros((slots,), dtype=torch.int64, device=device),
+        shards=None,
+        mtp=SimpleNamespace(absorb_batch=lambda *a, **kw: None),
+        completion=SimpleNamespace(merge=lambda *a, **kw: None),
+        frame=torch.zeros((1,), dtype=torch.int32, device=device),
+    )
+    round_op.batch = b
+    round_op.width = w
+    round_op.prefill = prefill
+    round_op.tokens = tokens
+    round_op.vocabulary_parallel = False
+    round_op.local_vocab = vocab
+    round_op.prompt_inputs = prompt_inputs
+    round_op.decode_inputs = decode_inputs
+    round_op.prompt_gdp = prompt_gdp
+    round_op.decode_gdp = decode_gdp
+    round_op.packing = packing
+    round_op.mixed_metadata = mixed_meta
+    round_op.conv_state = _FakeConvState()
+    round_op.prompt_mtp_scratch = m5_mixed.MixedPromptMTPScratch.allocate(prefill, b, dim, device)
+    round_op.validation = lambda x: x
+    round_op.prompt_token_state = SimpleNamespace(
+        gather=lambda: None,
+        consume=lambda: None,
+        active=torch.tensor([1], dtype=torch.int32),
+        positions=torch.tensor([0], dtype=torch.int64),
+    )
+    round_op.decode_token_state = SimpleNamespace(
+        gather=lambda: None,
+        active=torch.tensor([0, 1, 1], dtype=torch.int32),
+        positions=torch.tensor([0, 0, 5], dtype=torch.int64),
+        pending_tokens=torch.tensor([0, 11, 12], dtype=torch.int64),
+    )
+    round_op._sampling_scratch = lambda _dev: {
+        "proposal": {
+            "probabilities": torch.full((b, 1, vocab), 1.0 / vocab, dtype=torch.float32),
+            "valid": torch.ones((b, 1), dtype=torch.bool),
+        },
+        "target": {
+            "probabilities": torch.full((b, w, vocab), 1.0 / vocab, dtype=torch.float32),
+            "valid": torch.ones((b, w), dtype=torch.bool),
+        },
+        "verify": {},
+    }
+    round_op._run_mtp_draft_step = lambda tok, hid, pos, tables, mask: (
+        torch.zeros((b, dim), dtype=torch.bfloat16),
+        torch.zeros((b, vocab), dtype=torch.float32),
+    )
+    round_op.proposals = (SimpleNamespace(run=lambda scratch, logits, **kw: kw["sampled"].fill_(5)),)
+    class _FakeMixedDecoder:
+        def __init__(self) -> None:
+            self.scratch = SimpleNamespace(selected_hidden=torch.zeros((b * w + 1, dim), dtype=torch.bfloat16))
+
+        def __call__(self):
+            return (
+                torch.zeros((b * w + 1, vocab), dtype=torch.float32),
+                torch.zeros((tokens, dim), dtype=torch.bfloat16),
+            )
+
+        def commit_gdp_speculation(self, **kw) -> None:
+            events.append(
+                ("commit_gdp", {"source": kw["source_state_indices"].tolist(), "final": kw["final_state_indices"].tolist()})
+            )
+
+    round_op.mixed_decoder = _FakeMixedDecoder()
+    round_op.prompt_sampler = SimpleNamespace(run=lambda logits: None)
+    round_op.target_dist = SimpleNamespace(run=lambda *a, **kw: None)
+    round_op.verify_op = SimpleNamespace(run=lambda *a, **kw: SimpleNamespace())
+    round_op.commit_op = lambda logits_bw, **kw: SimpleNamespace(
+        emitted_count=torch.tensor([0, 2, 1], dtype=torch.int32)
+    )
+    round_op._pack_prog = None
+    round_op._pack_opts = {}
+    round_op.prompt_completion = None
+    round_op.decode_completion = None
+
+    round_op()
+
+    assert decode_gdp.state_is_fresh.tolist() == [True, True, False]
+    assert decode_gdp.initial_state_indices.tolist() == [0, 0, 3]
+    assert decode_gdp.state_slot_ids.tolist() == [-1, 2, 3]
+    assert decode_gdp.final_state_indices.tolist() == [0, 2, 3]
+
+    snap_ev = next(payload for name, payload in events if name == "snapshot")
+    rb_ev = next(payload for name, payload in events if name == "rollback")
+    assert snap_ev == {"source": [0, 0, 3], "num_seqs": [3], "batch_limit": b}
+    # Row 0 (prompt) is skipped via -1; fresh decode row 1 uses state_slot_ids=2 (not initial_state_indices=0).
+    assert rb_ev == {
+        "source": [-1, 2, 3],
+        "final": [0, 2, 3],
+        "accepted": [0, 2, 1],
+        "num_seqs": [3],
+        "batch_limit": b,
+    }
 
 
 # ---------------------------------------------------------------------------
