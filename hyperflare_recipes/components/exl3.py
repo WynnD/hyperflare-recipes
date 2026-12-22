@@ -39,7 +39,7 @@ from ignition.preparation.triton import launch_triton, prepare_triton
 from ignition.preparation.tuning import declare, register_finalizer
 
 EXL3_MUL1_SENTINEL = 0x83DCD12D
-EXL3_EXPERT_BITS: tuple[int | float, ...] = (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+EXL3_EXPERT_BITS: tuple[int | float, ...] = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
 EXL3_DENSE_BITS: tuple[int | float, ...] = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8)
 _LOCK_ELEMENTS = 262_144
 
