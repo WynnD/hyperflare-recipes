@@ -106,6 +106,8 @@ def _uses_fused_swiglu(activation, down_weight, device):
 
     canonical_silu = (type(activation) is SiLUActivation
                       or type(activation) is torch.nn.SiLU and not activation.inplace)
+    if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] < 12:
+        return False
     return canonical_silu and isinstance(down_weight, NVFP4LinearWeight) and not sm103_projection.is_sm103(device)
 
 
