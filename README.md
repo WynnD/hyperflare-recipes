@@ -1,4 +1,6 @@
 > **Coding agents:** skip this README and read [AGENTS.md](AGENTS.md) directly.
+>
+> **Ampere (`SM80`/`SM86`) preview branch:** See the [Ampere preview guide](docs/ampere.md) for clone/build instructions, serving the verified RTX 3090 GA102 core, and exporting your own Ampere cores.
 
 # Hyperflare Recipes
 
