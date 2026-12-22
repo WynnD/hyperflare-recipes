@@ -23,6 +23,7 @@ from ignition.declaration import (
     SpeculativeMethod,
 )
 from ignition.errors import UsageError
+from ignition.planning import SUPPORTED_CAPABILITIES
 from ignition.parameters import (
     MixedPrefillParameters,
     ParameterContext,
@@ -61,6 +62,8 @@ _GRAPH_BYTES = {1: 7168 << 20, 2: 8000 << 20, 4: 8576 << 20}
 # TP1 reserve reflects measured SM120 Qwen4-35B capture pool (~710 MiB); TP2/TP4 retain conservative defaults.
 _GRAPH_BYTES_QWEN4_35B = {1: 2560 << 20, 2: 5632 << 20, 4: 6144 << 20}
 _MOE_DECODE_A16_INTERMEDIATE_WIDTH = 640
+_AMPERE_CAPABILITIES = ((8, 0), (8, 6))
+_PREPARATION_CAPABILITIES = (*SUPPORTED_CAPABILITIES, *_AMPERE_CAPABILITIES)
 # Fixed VisionInputs upload buffers (16,384 patches), per-slot 16,384-vector BF16 feature arenas,
 # and replicated model.visual.* tower weights per rank.
 _VISION_INPUT_BYTES = 101_711_900
@@ -311,6 +314,13 @@ class Qwen38Parameters(RecipeParameters):
                 raise UsageError("--force-dense-a16 cannot accompany --native-dense-activations")
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-dense-a16 requires SM120/121 GPUs")
+        if self.native_dense_activations.enabled and any(
+            gpu.capability in _AMPERE_CAPABILITIES for gpu in context.gpus
+        ):
+            raise UsageError(
+                "--native-dense-activations is not supported on Ampere (SM80/SM86) GPUs;"
+                " omit it to use automatic activation precision"
+            )
         if self.shard_hyperconnections and context.world_size is not None and context.world_size < 2:
             raise UsageError("--shard-hyperconnections requires tensor parallelism")
         if self.steering_sidecar is not None:
@@ -595,6 +605,7 @@ RECIPE = Recipe(
     served_model_name="Qwen3.8-Flash-Next",
     prepare=prepare,
     usage=usage,
+    preparation_capabilities=_PREPARATION_CAPABILITIES,
     inspect_replacement=inspect_replacement,
     # Thinking defaults; bounds span thinking/instruct presets: https://huggingface.co/Qwen/Qwen3.8-Flash-Next#best-practices.
     sampling_defaults=SamplingDefaults(
@@ -724,6 +735,7 @@ QWEN4_35B_RECIPE = Recipe(
     served_model_name="Qwen4-35B-A3B",
     prepare=prepare,
     usage=usage,
+    preparation_capabilities=_PREPARATION_CAPABILITIES,
     inspect_replacement=inspect_replacement,
     sampling_defaults=SamplingDefaults(
         temperature=1., top_p=.95, top_k=20,

@@ -86,6 +86,13 @@ class MTPWeightLoader(QwenWeightLoader):
         fmt, mode = expert_format(self.quantization, prefix)
         if fmt == "nvfp4_csf":
             raise ValueError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
+        if (
+            self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device)[0] < 12
+            and fmt in ("nvfp4", "mxfp4")
+            and mode != "a16"
+        ):
+            mode = "a16"
         compressed = self.quantization.get(prefix, {}).get("storage") == "compressed_tensors"
         if compressed and mode == "a16":
             _require_equal_fc1_global_scales(self._sources, prefix, ids)
