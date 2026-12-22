@@ -62,6 +62,8 @@ _NANO_PLAIN_PAGE_BYTES = 337_920
 _NANO_SPECULATIVE_PAGE_BYTES = 411_904
 # Tight graph/scratch overhead for EXL3 Nano on 24 GiB single-GPU cards (e.g. RTX 3090).
 _NANO_EXL3_GRAPH_BYTES = 640 << 20
+# Per-rank overhead for EXL3 TP2/TP4 (PCIe collective IPC buffers + replicated embeddings/latent projections).
+_NANO_EXL3_TP_GRAPH_BYTES = 2 << 30
 _AMPERE_CAPABILITIES = ((8, 0), (8, 6))
 _VOCAB_SIZE = 262_144
 _NANO_HIDDEN_SIZE = 3_072
@@ -936,22 +938,34 @@ def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkp
     estimate = estimate_mistral5_exl3_bytes(metadata, raw_config=raw)
     base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
 
+    text_cfg = raw.get("text_config", raw)
+    hidden_size = int(text_cfg.get("hidden_size", _NANO_HIDDEN_SIZE)) if isinstance(text_cfg, dict) else _NANO_HIDDEN_SIZE
+    is_flash = hidden_size >= _FLASH_HIDDEN_SIZE
+
     def _exl3_rank_costs(world_size: int, state_row_bytes: int, page_bytes: int) -> RankCosts:
+        if is_flash:
+            graph_bytes = _FLASH_GRAPH_BYTES
+        else:
+            graph_bytes = _NANO_EXL3_GRAPH_BYTES if world_size == 1 else _NANO_EXL3_TP_GRAPH_BYTES
         return RankCosts(
             state_row_bytes=state_row_bytes,
             page_bytes=page_bytes,
-            graph_bytes=_NANO_EXL3_GRAPH_BYTES,
+            graph_bytes=graph_bytes,
             # HF EXL3 checkpoints prepare language-model-only until EXL3 vision loading lands (#605).
             vision_bytes=0,
             vision_slot_bytes=0,
             page_tokens=64 * world_size if world_size > 1 else None,
         )
 
+    base_ranks = _FLASH_RANKS if is_flash else _NANO_RANKS
+    base_plain_ranks = _FLASH_PLAIN_RANKS if is_flash else _NANO_PLAIN_RANKS
     exl3_ranks = MappingProxyType({
-        1: _exl3_rank_costs(1, 36_471_552, _NANO_SPECULATIVE_PAGE_BYTES),
+        tp: _exl3_rank_costs(tp, base_ranks[tp].state_row_bytes, base_ranks[tp].page_bytes)
+        for tp in (1, 2, 4)
     })
     exl3_plain_ranks = MappingProxyType({
-        1: _exl3_rank_costs(1, 28_754_176, _NANO_PLAIN_PAGE_BYTES),
+        tp: _exl3_rank_costs(tp, base_plain_ranks[tp].state_row_bytes, base_plain_ranks[tp].page_bytes)
+        for tp in (1, 2, 4)
     })
     base_fields.update(
         stored_bytes=estimate.total_stored_bytes,

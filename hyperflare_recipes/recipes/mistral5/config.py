@@ -916,7 +916,7 @@ class Mistral5Config:
         world = shard.world_size
         if world < 1:
             raise ValueError(f"Tensor-parallel world size must be positive, got {world}")
-        checks = (
+        checks: list[tuple[int, int, str]] = [
             (self.vocab_size, 1, "vocab_size"),
             (self.n_heads, 1, "n_heads"),
             (self.gdp.n_qk_heads, 1, "gdp.n_qk_heads"),
@@ -925,7 +925,32 @@ class Mistral5Config:
             (self.moe.shared_intermediate_dim, 32, "moe.shared_intermediate_dim"),
             (self.moe.expert_hidden_dim, 128, "moe.expert_hidden_dim"),
             (2 * self.dim, 32, "mtp_linear input width"),
-        )
+        ]
+        if self.is_hf_exl3 and world > 1:
+            # EXL3 applies block-128 Hadamard rotations on both input and output axes, so
+            # every sharded projection axis must divide into 128-aligned rank slices.
+            if self.dim % 128 != 0:
+                raise ValueError(f"Mistral 5 EXL3 dim={self.dim} must be divisible by 128 for TP={world}")
+            if self.moe.expert_latent_dim % 128 != 0:
+                raise ValueError(
+                    f"Mistral 5 EXL3 moe.expert_latent_dim={self.moe.expert_latent_dim} "
+                    f"must be divisible by 128 for TP={world}"
+                )
+            checks.extend(
+                [
+                    (self.vocab_size, 128, "EXL3 vocab_size"),
+                    (self.n_heads * self.head_dim, 128, "EXL3 Sparse MQA q_dim"),
+                    (self.gdp.q_dim, 128, "EXL3 gdp.q_dim"),
+                    (self.gdp.k_dim, 128, "EXL3 gdp.k_dim"),
+                    (self.gdp.v_dim, 128, "EXL3 gdp.v_dim"),
+                    (self.gdp.output_dim, 128, "EXL3 gdp.output_dim"),
+                    (self.hidden_dim, 128, "EXL3 hidden_dim"),
+                    (self.moe.shared_intermediate_dim, 128, "EXL3 moe.shared_intermediate_dim"),
+                    (self.moe.expert_hidden_dim, 128, "EXL3 moe.expert_hidden_dim"),
+                ]
+            )
+            if self.mtp is not None:
+                checks.append((2 * self.dim, 128, "EXL3 mtp.fc input width"))
         for total, align, label in checks:
             if total % world or (total // world) % align:
                 raise ValueError(

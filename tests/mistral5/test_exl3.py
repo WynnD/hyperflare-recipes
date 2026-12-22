@@ -313,11 +313,17 @@ def test_exl3_replacement_resolution_vision_downgrade_and_flag_rejection(tmp_pat
     assert model.recipe is RECIPE
     assert isinstance(model.checkpoint, Mistral5Exl3Checkpoint)
     assert _is_exl3_checkpoint(model.checkpoint)
-    assert model.recipe.checkpoint_tensor_parallel(model.checkpoint) == (1,)
+    assert model.recipe.checkpoint_tensor_parallel(model.checkpoint) == (1, 2, 4)
     # Vision is disabled for EXL3 until multimodal vision loading lands (#605).
-    assert model.checkpoint.ranks[1].vision_bytes == 0
-    assert model.checkpoint.ranks[1].vision_slot_bytes == 0
-    assert model.checkpoint.plain_ranks[1].vision_bytes == 0
+    for tp in (1, 2, 4):
+        assert model.checkpoint.ranks[tp].vision_bytes == 0
+        assert model.checkpoint.ranks[tp].vision_slot_bytes == 0
+        assert model.checkpoint.plain_ranks[tp].vision_bytes == 0
+        assert model.checkpoint.ranks[tp].page_tokens == (None if tp == 1 else 64 * tp)
+        assert model.checkpoint.plain_ranks[tp].page_tokens == (None if tp == 1 else 64 * tp)
+    assert model.checkpoint.ranks[1].graph_bytes == (640 << 20)
+    assert model.checkpoint.ranks[2].graph_bytes == (2 << 30)
+    assert model.checkpoint.ranks[4].graph_bytes == (2 << 30)
 
     ctx = ParameterContext(
         recipe=RECIPE,
@@ -892,3 +898,441 @@ def test_exl3_weight_loader_direct_caller_fail_closed_guards():
     loader.config = replace(cfg, mtp=replace(cfg.mtp, is_moe=False))
     with pytest.raises(ValueError, match="EXL3 MTP loader requires mtp.is_moe=True"):
         loader.load_mtp(0)
+
+
+def test_exl3_validate_shard_enforces_128_alignment():
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+
+    cfg = Mistral5Config.from_hf_dict(_sample_hf_nemochonk_config())
+    for tp in (1, 2, 4):
+        cfg.validate_shard(TensorParallelShard(rank=0, world_size=tp))
+
+    # NemoChonk Nano has gdp.output_dim = 24 * 64 = 1536; 1536 / 8 = 192 is not 128-aligned.
+    with pytest.raises(ValueError, match="128-aligned shards across TP=8"):
+        cfg.validate_shard(TensorParallelShard(rank=0, world_size=8))
+
+
+def test_exl3_tp2_tp4_weight_sharding_exact_partition():
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.mistral5.weights import (
+        GDPWeights,
+        LatentMoEWeights,
+        Mistral5WeightLoader,
+        SparseMQAWeights,
+        UngatedMLPWeights,
+    )
+
+    raw = _sample_hf_nemochonk_config()
+    text = raw["text_config"]
+    text.update(
+        {
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "vocab_size": 512,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 1,
+            "head_dim": 128,
+            "gdp_n_qk_heads": 8,
+            "gdp_n_v_heads": 8,
+            "gdp_qk_head_dim": 64,
+            "gdp_v_head_dim": 64,
+            "gdp_num_householder": 2,
+            "gdp_conv_kernel_size": 4,
+            "moe_num_experts": 2,
+            "moe_num_experts_per_tok": 1,
+            "moe_expert_latent_dim": 128,
+            "moe_expert_hidden_dim": 512,
+            "moe_num_shared_experts": 1,
+            "dsa_n_heads": 2,
+            "dsa_head_dim": 64,
+            "mtp_dsa_n_heads": 2,
+            "mtp_dsa_head_dim": 64,
+            "hybrid_layer_pattern": "M-*E",
+            "num_hidden_layers": 4,
+        }
+    )
+    raw["hidden_size"] = 256
+    raw["vocab_size"] = 512
+    raw["num_hidden_layers"] = 4
+    cfg = Mistral5Config.from_hf_dict(raw)
+
+    mul1 = torch.tensor(EXL3_MUL1_SENTINEL, dtype=torch.int64).to(torch.int32)
+    sources: dict[str, torch.Tensor] = {}
+    rng = torch.Generator().manual_seed(2026)
+
+    def _add_exl3(prefix: str, in_dim: int, out_dim: int, bits: int = 2) -> None:
+        tile_w = 16 * bits
+        sources[f"{prefix}.trellis"] = torch.randint(
+            -32768, 32767, (in_dim // 16, out_dim // 16, tile_w), dtype=torch.int16, generator=rng
+        )
+        sources[f"{prefix}.suh"] = torch.randn((in_dim,), generator=rng).to(torch.float16)
+        sources[f"{prefix}.svh"] = torch.randn((out_dim,), generator=rng).to(torch.float16)
+        sources[f"{prefix}.mul1"] = mul1
+
+    def _add_wide_res(prefix: str, branch: str) -> None:
+        conn = f"{prefix}.{branch}_connection"
+        sources[f"{conn}.reader.read_logit"] = torch.randn((3,), generator=rng)
+        sources[f"{conn}.writer.write_logit"] = torch.randn((3,), generator=rng)
+        sources[f"{conn}.writer.retention_logit"] = torch.randn((3,), generator=rng)
+
+    def _add_sparse_mqa(prefix: str) -> None:
+        q_dim = cfg.n_heads * cfg.head_dim
+        kv_dim = cfg.n_kv_heads * cfg.head_dim
+        _add_exl3(f"{prefix}.q_proj", cfg.dim, q_dim)
+        _add_exl3(f"{prefix}.k_proj", cfg.dim, kv_dim)
+        _add_exl3(f"{prefix}.v_proj", cfg.dim, kv_dim)
+        _add_exl3(f"{prefix}.o_proj", q_dim, cfg.dim)
+        sources[f"{prefix}.indexer_q_input_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+        sources[f"{prefix}.indexer_q_input_norm.bias"] = torch.zeros((cfg.dim,), dtype=torch.bfloat16)
+        sources[f"{prefix}.indexer_k_norm.weight"] = torch.ones((cfg.dsa.head_dim,), dtype=torch.bfloat16)
+        sources[f"{prefix}.indexer_k_norm.bias"] = torch.zeros((cfg.dsa.head_dim,), dtype=torch.bfloat16)
+        sources[f"{prefix}.indexer_wq_b.weight"] = torch.randn(
+            (cfg.dsa.n_heads * cfg.dsa.head_dim, cfg.dim), generator=rng
+        ).to(torch.bfloat16)
+        sources[f"{prefix}.indexer_wk.weight"] = torch.randn((cfg.dsa.head_dim, cfg.dim), generator=rng).to(
+            torch.bfloat16
+        )
+        sources[f"{prefix}.indexer_weights_proj.weight"] = torch.randn(
+            (cfg.dsa.n_heads, cfg.dim), generator=rng
+        ).to(torch.bfloat16)
+
+    def _add_latent_moe(prefix: str, *, with_wide: bool) -> None:
+        if with_wide:
+            sources[f"{prefix}.shortcut_moe_reader.read_logit"] = torch.randn((3,), generator=rng)
+        sources[f"{prefix}.shortcut_moe_pre_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+        sources[f"{prefix}.gate.weight"] = torch.randn((cfg.moe.num_experts, cfg.dim), generator=rng).to(
+            torch.bfloat16
+        )
+        sources[f"{prefix}.router_biases"] = torch.zeros((cfg.moe.num_experts,), dtype=torch.float32)
+        _add_exl3(f"{prefix}.routed_expert_down_proj", cfg.dim, cfg.moe.expert_latent_dim)
+        sources[f"{prefix}.routed_expert_norm.weight"] = torch.ones(
+            (cfg.moe.expert_latent_dim,), dtype=torch.bfloat16
+        )
+        _add_exl3(f"{prefix}.routed_expert_up_proj", cfg.moe.expert_latent_dim, cfg.dim)
+        _add_exl3(f"{prefix}.shared_w1", cfg.dim, cfg.moe.shared_intermediate_dim)
+        _add_exl3(f"{prefix}.shared_w2", cfg.moe.shared_intermediate_dim, cfg.dim)
+        for e in range(cfg.moe.num_experts):
+            _add_exl3(f"{prefix}.experts.{e}.w1", cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim)
+            _add_exl3(f"{prefix}.experts.{e}.w2", cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim)
+
+    _add_exl3("lm_head", cfg.dim, cfg.vocab_size, bits=4)
+
+    # Layer 0: GDP + dense FFN
+    b0 = "model.language_model.layers.0"
+    sources[f"{b0}.attention_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    _add_wide_res(b0, "attention")
+    _add_exl3(f"{b0}.mixer.q_proj", cfg.dim, cfg.gdp.q_dim)
+    _add_exl3(f"{b0}.mixer.k_proj", cfg.dim, cfg.gdp.k_dim)
+    _add_exl3(f"{b0}.mixer.v_proj", cfg.dim, cfg.gdp.v_dim)
+    _add_exl3(f"{b0}.mixer.o_gate_proj", cfg.dim, cfg.gdp.output_dim)
+    _add_exl3(f"{b0}.mixer.o_proj", cfg.gdp.output_dim, cfg.dim)
+    sources[f"{b0}.mixer.decay_proj.weight"] = torch.randn((cfg.gdp.decay_dim, cfg.dim), generator=rng).to(
+        torch.float16
+    )
+    sources[f"{b0}.mixer.beta_proj.weight"] = torch.randn((cfg.gdp.beta_dim, cfg.dim), generator=rng).to(
+        torch.float16
+    )
+    sources[f"{b0}.mixer.conv1d.weight"] = torch.randn(
+        (cfg.gdp.conv_dim, 1, cfg.gdp.conv_kernel_size), generator=rng
+    ).to(torch.float16)
+    sources[f"{b0}.mixer.A_log"] = torch.randn((cfg.gdp.n_v_heads,), generator=rng)
+    sources[f"{b0}.mixer.dt_bias"] = torch.randn((cfg.gdp.n_v_heads,), generator=rng)
+    sources[f"{b0}.mixer.o_norm.weight"] = torch.randn((cfg.gdp.output_dim,), generator=rng).to(torch.bfloat16)
+    sources[f"{b0}.ffn_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    _add_wide_res(b0, "ffn")
+    _add_exl3(f"{b0}.ffn.w1", cfg.dim, cfg.hidden_dim)
+    _add_exl3(f"{b0}.ffn.w2", cfg.hidden_dim, cfg.dim)
+
+    # Layer 1: Sparse MQA + Shortcut Latent MoE
+    b1 = "model.language_model.layers.1"
+    sources[f"{b1}.attention_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    _add_wide_res(b1, "attention")
+    _add_sparse_mqa(f"{b1}.mixer")
+    sources[f"{b1}.ffn_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    _add_wide_res(b1, "ffn")
+    _add_latent_moe(f"{b1}.ffn", with_wide=True)
+
+    # MTP layer 0
+    sources["mtp.pre_fc_norm_embedding.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    sources["mtp.pre_fc_norm_hidden.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    _add_exl3("mtp.fc", 2 * cfg.dim, cfg.dim)
+    sources["mtp.norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    sources["mtp.layers.0.attention_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    _add_sparse_mqa("mtp.layers.0.mixer")
+    sources["mtp.layers.0.ffn_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    _add_latent_moe("mtp.layers.0.ffn", with_wide=False)
+
+    def _make_loader(rank: int, world: int) -> Mistral5WeightLoader:
+        shard = TensorParallelShard(rank=rank, world_size=world)
+        cfg.validate_shard(shard)
+        loader = object.__new__(Mistral5WeightLoader)
+        loader.config = cfg
+        loader.shard = shard
+        loader.device = torch.device("cpu")
+        loader._session = SimpleNamespace(flush=lambda: None)
+        loader._display = None
+        loader._overlay_keys = set()
+        loader._overlay_storage_ptrs = set()
+        loader._overlay_copied_bytes = 0
+        loader._sources = sources
+
+        def _fake_copy(dst, src, *, numeric=True):
+            del numeric
+            dst.copy_(src)
+
+        loader._copy = _fake_copy
+        return loader
+
+    # Non-128-aligned EXL3 linear slice must fail closed.
+    loader_tp1 = _make_loader(0, 1)
+    with pytest.raises(ValueError, match="aligned, nonempty"):
+        loader_tp1.load_exl3_linear("lm_head", rows=(0, 64), temporary=True)
+    with pytest.raises(ValueError, match="aligned, nonempty"):
+        loader_tp1.load_exl3_linear("mtp.fc", columns=(0, 64), temporary=True)
+
+    full_lm = loader_tp1.load_lm_head(temporary=True)
+    full_b0 = loader_tp1.load_block(0, temporary=True)
+    full_b1 = loader_tp1.load_block(1, temporary=True)
+    full_mtp = loader_tp1.load_mtp(0, temporary=True)
+    assert isinstance(full_b0.mixer, GDPWeights) and isinstance(full_b0.ffn, UngatedMLPWeights)
+    assert isinstance(full_b1.mixer, SparseMQAWeights) and isinstance(full_b1.ffn, LatentMoEWeights)
+
+    for world in (2, 4):
+        loaders = [_make_loader(r, world) for r in range(world)]
+        sh_lm = [ld.load_lm_head(temporary=True) for ld in loaders]
+        assert all(w.out_features == cfg.vocab_size // world and w.in_features == cfg.dim for w in sh_lm)
+        assert torch.equal(torch.cat([w.trellis for w in sh_lm], dim=1), full_lm.trellis)
+        assert torch.equal(torch.cat([w.svh for w in sh_lm], dim=0), full_lm.svh)
+        assert all(torch.equal(w.suh, full_lm.suh) for w in sh_lm)
+
+        # Block 0: GDP + dense FFN
+        sh_b0 = [ld.load_block(0, temporary=True) for ld in loaders]
+        mixers0 = [b.mixer for b in sh_b0]
+        assert all(isinstance(m, GDPWeights) for m in mixers0)
+        assert all(m.local_heads == cfg.gdp.n_v_heads // world for m in mixers0)
+        for part_idx in range(4):
+            assert torch.equal(
+                torch.cat([m.wqkv_gate.parts[part_idx].trellis for m in mixers0], dim=1),
+                full_b0.mixer.wqkv_gate.parts[part_idx].trellis,
+            )
+            assert torch.equal(
+                torch.cat([m.wqkv_gate.parts[part_idx].svh for m in mixers0], dim=0),
+                full_b0.mixer.wqkv_gate.parts[part_idx].svh,
+            )
+        assert torch.equal(torch.cat([m.wo.trellis for m in mixers0], dim=0), full_b0.mixer.wo.trellis)
+        assert torch.equal(torch.cat([m.wo.suh for m in mixers0], dim=0), full_b0.mixer.wo.suh)
+        assert torch.equal(torch.cat([m.A_log for m in mixers0], dim=0), full_b0.mixer.A_log)
+        assert torch.equal(torch.cat([m.dt_bias for m in mixers0], dim=0), full_b0.mixer.dt_bias)
+        assert torch.equal(torch.cat([m.o_norm for m in mixers0], dim=0), full_b0.mixer.o_norm)
+        # Reconstruct concatenated [q | k | v] conv1d across ranks.
+        q_loc = cfg.gdp.q_dim // world
+        k_loc = cfg.gdp.k_dim // world
+        conv_q = torch.cat([m.conv1d[:q_loc] for m in mixers0], dim=0)
+        conv_k = torch.cat([m.conv1d[q_loc : q_loc + k_loc] for m in mixers0], dim=0)
+        conv_v = torch.cat([m.conv1d[q_loc + k_loc :] for m in mixers0], dim=0)
+        assert torch.equal(torch.cat((conv_q, conv_k, conv_v), dim=0), full_b0.mixer.conv1d)
+        # Reconstruct [decay | beta] across ranks.
+        h_loc = cfg.gdp.n_v_heads // world
+        dec_cat = torch.cat([m.w_decay_beta[:h_loc] for m in mixers0], dim=0)
+        beta_cat = torch.cat([m.w_decay_beta[h_loc:] for m in mixers0], dim=0)
+        assert torch.equal(torch.cat((dec_cat, beta_cat), dim=0), full_b0.mixer.w_decay_beta)
+
+        ffns0 = [b.ffn for b in sh_b0]
+        assert torch.equal(torch.cat([f.w1.trellis for f in ffns0], dim=1), full_b0.ffn.w1.trellis)
+        assert torch.equal(torch.cat([f.w2.trellis for f in ffns0], dim=0), full_b0.ffn.w2.trellis)
+
+        # Block 1: Sparse MQA + Latent MoE
+        sh_b1 = [ld.load_block(1, temporary=True) for ld in loaders]
+        mixers1 = [b.mixer for b in sh_b1]
+        assert all(isinstance(m, SparseMQAWeights) and m.local_q_heads == cfg.n_heads // world for m in mixers1)
+        assert torch.equal(
+            torch.cat([m.qkv_proj.parts[0].trellis for m in mixers1], dim=1),
+            full_b1.mixer.qkv_proj.parts[0].trellis,
+        )
+        assert all(torch.equal(m.qkv_proj.parts[1].trellis, full_b1.mixer.qkv_proj.parts[1].trellis) for m in mixers1)
+        assert all(torch.equal(m.qkv_proj.parts[2].trellis, full_b1.mixer.qkv_proj.parts[2].trellis) for m in mixers1)
+        assert torch.equal(torch.cat([m.wo.trellis for m in mixers1], dim=0), full_b1.mixer.wo.trellis)
+
+        moes1 = [b.ffn for b in sh_b1]
+        assert all(m.experts.intermediate_size == cfg.moe.expert_hidden_dim // world for m in moes1)
+        assert torch.equal(
+            torch.cat([m.experts.w1_trellis for m in moes1], dim=2), full_b1.ffn.experts.w1_trellis
+        )
+        assert torch.equal(torch.cat([m.experts.w1_svh for m in moes1], dim=1), full_b1.ffn.experts.w1_svh)
+        assert torch.equal(
+            torch.cat([m.experts.w2_trellis for m in moes1], dim=1), full_b1.ffn.experts.w2_trellis
+        )
+        assert torch.equal(torch.cat([m.experts.w2_suh for m in moes1], dim=1), full_b1.ffn.experts.w2_suh)
+        assert torch.equal(
+            torch.cat([m.shared_experts.w1.trellis for m in moes1], dim=1),
+            full_b1.ffn.shared_experts.w1.trellis,
+        )
+        assert torch.equal(
+            torch.cat([m.shared_experts.w2.trellis for m in moes1], dim=0),
+            full_b1.ffn.shared_experts.w2.trellis,
+        )
+
+        # MTP: mtp.fc column-sharded, attention & MoE sharded identically
+        sh_mtp = [ld.load_mtp(0, temporary=True) for ld in loaders]
+        assert all(m.linear.in_features == (2 * cfg.dim) // world and m.linear.out_features == cfg.dim for m in sh_mtp)
+        assert torch.equal(torch.cat([m.linear.trellis for m in sh_mtp], dim=0), full_mtp.linear.trellis)
+        assert torch.equal(torch.cat([m.linear.suh for m in sh_mtp], dim=0), full_mtp.linear.suh)
+        assert all(torch.equal(m.linear.svh, full_mtp.linear.svh) for m in sh_mtp)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+def test_exl3_tp2_tp4_cuda_numerical_parity():
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.exl3 import (
+        PreparedEXL3RoutedExperts,
+        TrellisProjection,
+        release_exl3_session_state,
+    )
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.mistral5.weights import Mistral5WeightLoader
+
+    device = torch.device("cuda", 0)
+    raw = _sample_hf_nemochonk_config()
+    text = raw["text_config"]
+    text.update(
+        {
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "vocab_size": 512,
+            "moe_num_experts": 2,
+            "moe_num_experts_per_tok": 2,
+            "moe_expert_latent_dim": 128,
+            "moe_expert_hidden_dim": 512,
+            "moe_num_shared_experts": 1,
+        }
+    )
+    cfg = Mistral5Config.from_hf_dict(raw)
+
+    rng = torch.Generator(device="cpu").manual_seed(4242)
+    mul1 = torch.tensor(EXL3_MUL1_SENTINEL, dtype=torch.int64).to(torch.int32)
+    sources: dict[str, torch.Tensor] = {}
+
+    def _add_exl3(prefix: str, in_dim: int, out_dim: int, bits: int = 2) -> None:
+        sources[f"{prefix}.trellis"] = torch.randint(
+            -32768, 32767, (in_dim // 16, out_dim // 16, 16 * bits), dtype=torch.int16, generator=rng
+        )
+        # Keep suh/svh bounded near +/- 0.125 so random trellis products stay well inside FP16 range.
+        sources[f"{prefix}.suh"] = (
+            torch.randint(0, 2, (in_dim,), generator=rng).float() * 2.0 - 1.0
+        ).to(torch.float16) * 0.25
+        sources[f"{prefix}.svh"] = (
+            torch.randint(0, 2, (out_dim,), generator=rng).float() * 2.0 - 1.0
+        ).to(torch.float16) * 0.25
+        sources[f"{prefix}.mul1"] = mul1
+
+    _add_exl3("col_proj", 256, 512, bits=4)
+    _add_exl3("row_proj", 512, 256, bits=2)
+    for e in range(2):
+        _add_exl3(f"moe.experts.{e}.w1", 128, 512, bits=2)
+        _add_exl3(f"moe.experts.{e}.w2", 512, 128, bits=2)
+
+    def _make_loader(rank: int, world: int) -> Mistral5WeightLoader:
+        loader = object.__new__(Mistral5WeightLoader)
+        loader.config = cfg
+        loader.shard = TensorParallelShard(rank=rank, world_size=world)
+        loader.device = device
+        loader._session = SimpleNamespace(flush=lambda: None)
+        loader._display = None
+        loader._overlay_keys = set()
+        loader._overlay_storage_ptrs = set()
+        loader._overlay_copied_bytes = 0
+        loader._sources = sources
+
+        def _copy_to_gpu(dst, src, *, numeric=True):
+            del numeric
+            dst.copy_(src.to(device))
+
+        loader._copy = _copy_to_gpu
+        return loader
+
+    def _run_linear(weight, x_in: torch.Tensor) -> torch.Tensor:
+        with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+            try:
+                x_buf = x_in.clone()
+                out_buf = torch.empty((x_in.shape[0], weight.out_features), dtype=torch.bfloat16, device=device)
+                proj = TrellisProjection(x_buf, weight, out_buf, session=session, name="proj")
+                x_buf.copy_(x_in)
+                res = proj(x_buf).clone()
+                torch.cuda.synchronize(device)
+                return res
+            finally:
+                release_exl3_session_state(session)
+
+    def _run_moe(weight, x_in: torch.Tensor, topk_ids: torch.Tensor, topk_w: torch.Tensor) -> torch.Tensor:
+        with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+            try:
+                x_buf = x_in.clone()
+                ids_buf = topk_ids.clone()
+                w_buf = topk_w.clone()
+                out_buf = torch.empty((x_in.shape[0], weight.hidden_size), dtype=torch.bfloat16, device=device)
+                op = PreparedEXL3RoutedExperts(
+                    x_buf, weight, ids_buf, w_buf, out_buf, session=session, name="moe"
+                )
+                x_buf.copy_(x_in)
+                ids_buf.copy_(topk_ids)
+                w_buf.copy_(topk_w)
+                res = op().clone()
+                torch.cuda.synchronize(device)
+                return res
+            finally:
+                release_exl3_session_state(session)
+
+    ld1 = _make_loader(0, 1)
+    w_col_full = ld1.load_exl3_linear("col_proj", temporary=True)
+    w_row_full = ld1.load_exl3_linear("row_proj", temporary=True)
+    w_moe_full = ld1.load_exl3_routed_experts("moe", expert_ids=(0, 1), temporary=True)
+
+    for tokens in (1, 16):
+        x256 = torch.randn((tokens, 256), generator=rng).to(device=device, dtype=torch.bfloat16) * 0.5
+        x512 = torch.randn((tokens, 512), generator=rng).to(device=device, dtype=torch.bfloat16) * 0.5
+        x128 = torch.randn((tokens, 128), generator=rng).to(device=device, dtype=torch.bfloat16) * 0.5
+        topk_ids = torch.tensor([[0, 1]] * tokens, dtype=torch.int32, device=device)
+        topk_w = torch.tensor([[0.6, 0.4]] * tokens, dtype=torch.float32, device=device)
+
+        ref_col = _run_linear(w_col_full, x256)
+        ref_row = _run_linear(w_row_full, x512)
+        ref_moe = _run_moe(w_moe_full, x128, topk_ids, topk_w)
+
+        for world in (2, 4):
+            loaders = [_make_loader(r, world) for r in range(world)]
+            step = 512 // world
+
+            # Column-parallel: output shards concatenate to full TP=1 output.
+            col_parts = [
+                _run_linear(
+                    ld.load_exl3_linear("col_proj", rows=(r * step, (r + 1) * step), temporary=True),
+                    x256,
+                )
+                for r, ld in enumerate(loaders)
+            ]
+            got_col = torch.cat(col_parts, dim=1)
+            torch.testing.assert_close(got_col.float(), ref_col.float(), atol=2e-2, rtol=2e-2)
+
+            # Row-parallel: partial outputs sum (all-reduce) to full TP=1 output.
+            row_parts = [
+                _run_linear(
+                    ld.load_exl3_linear("row_proj", columns=(r * step, (r + 1) * step), temporary=True),
+                    x512[:, r * step : (r + 1) * step].contiguous(),
+                ).float()
+                for r, ld in enumerate(loaders)
+            ]
+            got_row = sum(row_parts)
+            torch.testing.assert_close(got_row, ref_row.float(), atol=5e-2, rtol=2e-2)
+
+            # Routed EXL3 MoE: sharded intermediate_size sums (all-reduce) to full TP=1 output.
+            moe_parts = [
+                _run_moe(
+                    ld.load_exl3_routed_experts("moe", expert_ids=(0, 1), temporary=True),
+                    x128,
+                    topk_ids,
+                    topk_w,
+                ).float()
+                for ld in loaders
+            ]
+            got_moe = sum(moe_parts)
+            torch.testing.assert_close(got_moe, ref_moe.float(), atol=5e-2, rtol=2e-2)

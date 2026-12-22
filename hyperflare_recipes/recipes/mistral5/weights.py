@@ -850,17 +850,24 @@ class Mistral5WeightLoader(DirectWeightLoader):
         self,
         tensor_names: Sequence[str],
         *,
+        row_ranges: Sequence[tuple[int, int] | None] | None = None,
         temporary: bool = False,
     ) -> torch.Tensor:
         """Load one or more 2D FP16/BF16 linear weights, concatenating along dim 0 as BF16."""
         self._require_open()
+        names = tuple(tensor_names)
+        ranges = (None,) * len(names) if row_ranges is None else tuple(row_ranges)
+        if not names or len(names) != len(ranges):
+            raise ValueError("BF16/FP16 linear group requires matching tensor_names and row_ranges")
         parts: list[torch.Tensor] = []
-        for name in tensor_names:
+        for name, row_range in zip(names, ranges, strict=True):
             src = self._sources[name]
             if src.ndim != 2 or src.dtype not in (torch.bfloat16, torch.float16):
                 raise ValueError(f"{name}: expected 2D BF16/FP16 matrix, got {src.dtype} {tuple(src.shape)}")
-            tmp = torch.empty(tuple(src.shape), dtype=src.dtype, device=self.device)
-            self._copy(tmp, src, numeric=False)
+            r0, r1 = _aligned_range(row_range, src.shape[0], 1)
+            sliced = src[r0:r1]
+            tmp = torch.empty(tuple(sliced.shape), dtype=src.dtype, device=self.device)
+            self._copy(tmp, sliced, numeric=False)
             parts.append(tmp)
         self._session.flush()
         bf16_parts = [p.to(torch.bfloat16) if p.dtype != torch.bfloat16 else p for p in parts]
@@ -875,9 +882,16 @@ class Mistral5WeightLoader(DirectWeightLoader):
         self,
         prefix: str,
         *,
+        rows: tuple[int, int] | None = None,
+        columns: tuple[int, int] | None = None,
         temporary: bool = False,
     ):
-        """Load one EXL3 MUL1 dense linear projection (trellis, suh, svh, mul1)."""
+        """Load one EXL3 MUL1 dense linear projection (trellis, suh, svh, mul1).
+
+        Optional ``rows`` (output-feature slice) and ``columns`` (input-feature
+        slice) must be 128-aligned because EXL3 applies block-128 Hadamard
+        transforms on both axes.
+        """
         from hyperflare_recipes.components.exl3 import (
             EXL3TrellisWeight,
             exl3_bits_from_trellis,
@@ -892,16 +906,27 @@ class Mistral5WeightLoader(DirectWeightLoader):
         if t_src.ndim != 3 or t_src.dtype != torch.int16:
             raise ValueError(f"{prefix}.trellis: expected 3D int16, got {t_src.dtype} {tuple(t_src.shape)}")
         bits = exl3_bits_from_trellis(tuple(t_src.shape), name=f"{prefix}.trellis")
-        in_features = int(t_src.shape[0]) * 16
-        out_features = int(t_src.shape[1]) * 16
+        full_in = int(t_src.shape[0]) * 16
+        full_out = int(t_src.shape[1]) * 16
+        if tuple(suh_src.shape) != (full_in,):
+            raise ValueError(f"{prefix}.suh: expected shape {(full_in,)}, got {tuple(suh_src.shape)}")
+        if tuple(svh_src.shape) != (full_out,):
+            raise ValueError(f"{prefix}.svh: expected shape {(full_out,)}, got {tuple(svh_src.shape)}")
+        r0, r1 = _aligned_range(rows, full_out, 128) if rows is not None else (0, full_out)
+        c0, c1 = _aligned_range(columns, full_in, 128) if columns is not None else (0, full_in)
+        in_features = c1 - c0
+        out_features = r1 - r0
+        t_slice = t_src[c0 // 16 : c1 // 16, r0 // 16 : r1 // 16, :]
+        suh_slice = suh_src[c0:c1]
+        svh_slice = svh_src[r0:r1]
         alloc = torch.empty if temporary else persistent_empty
-        trellis = alloc(tuple(t_src.shape), dtype=torch.int16, device=self.device)
-        suh = alloc(tuple(suh_src.shape), dtype=torch.float16, device=self.device)
-        svh = alloc(tuple(svh_src.shape), dtype=torch.float16, device=self.device)
+        trellis = alloc(tuple(t_slice.shape), dtype=torch.int16, device=self.device)
+        suh = alloc((in_features,), dtype=torch.float16, device=self.device)
+        svh = alloc((out_features,), dtype=torch.float16, device=self.device)
         mul1_tmp = torch.empty(tuple(mul1_src.shape), dtype=mul1_src.dtype, device=self.device)
-        self._copy(trellis, t_src, numeric=not temporary)
-        self._copy(suh, suh_src, numeric=not temporary)
-        self._copy(svh, svh_src, numeric=not temporary)
+        self._copy(trellis, t_slice, numeric=not temporary)
+        self._copy(suh, suh_slice, numeric=not temporary)
+        self._copy(svh, svh_slice, numeric=not temporary)
         self._copy(mul1_tmp, mul1_src, numeric=False)
         self._session.flush()
         validate_mul1_sentinel(mul1_tmp, name=f"{prefix}.mul1")
@@ -922,7 +947,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         expert_ids: Sequence[int] | None = None,
         temporary: bool = False,
     ):
-        """Load stacked EXL3 MUL1 routed experts (uniform bitrate per projection)."""
+        """Load stacked EXL3 MUL1 routed experts sharded along ``expert_hidden_dim / tp``."""
         from hyperflare_recipes.components.exl3 import (
             EXL3RoutedExpertsWeight,
             exl3_bits_from_trellis,
@@ -930,8 +955,6 @@ class Mistral5WeightLoader(DirectWeightLoader):
         )
 
         self._require_open()
-        if self.shard.world_size != 1:
-            raise ValueError("Mistral 5 EXL3 routed experts currently support TP=1 only")
         moe_cfg = self.config.moe
         ids = tuple(range(moe_cfg.num_experts)) if expert_ids is None else tuple(expert_ids)
         if not ids:
@@ -944,6 +967,24 @@ class Mistral5WeightLoader(DirectWeightLoader):
         w2_bits = exl3_bits_from_trellis(tuple(w2_t0.shape), name=f"{prefix}.experts.{e0}.w2.trellis")
         latent = moe_cfg.expert_latent_dim
         inter = moe_cfg.expert_hidden_dim
+        if self.shard.world_size == 1:
+            first, last = 0, inter
+        else:
+            first, last = self.shard.partition(inter, alignment=128)
+        local_inter = last - first
+        t_first, t_last = first // 16, last // 16
+        w1_tile_width = int(w1_t0.shape[2])
+        w2_tile_width = int(w2_t0.shape[2])
+        if tuple(w1_t0.shape[:2]) != (latent // 16, inter // 16):
+            raise ValueError(
+                f"{prefix}.experts.{e0}.w1.trellis: expected leading shape {(latent // 16, inter // 16)}, "
+                f"got {tuple(w1_t0.shape)}"
+            )
+        if tuple(w2_t0.shape[:2]) != (inter // 16, latent // 16):
+            raise ValueError(
+                f"{prefix}.experts.{e0}.w2.trellis: expected leading shape {(inter // 16, latent // 16)}, "
+                f"got {tuple(w2_t0.shape)}"
+            )
 
         m1_dtype = self._sources[f"{prefix}.experts.{e0}.w1.mul1"].dtype
         m2_dtype = self._sources[f"{prefix}.experts.{e0}.w2.mul1"].dtype
@@ -951,22 +992,22 @@ class Mistral5WeightLoader(DirectWeightLoader):
         m2_all = torch.empty((count,), dtype=m2_dtype, device=self.device)
 
         alloc = torch.empty if temporary else persistent_empty
-        w1_trellis = alloc((count, *w1_t0.shape), dtype=torch.int16, device=self.device)
+        w1_trellis = alloc((count, latent // 16, local_inter // 16, w1_tile_width), dtype=torch.int16, device=self.device)
         w1_suh = alloc((count, latent), dtype=torch.float16, device=self.device)
-        w1_svh = alloc((count, inter), dtype=torch.float16, device=self.device)
-        w2_trellis = alloc((count, *w2_t0.shape), dtype=torch.int16, device=self.device)
-        w2_suh = alloc((count, inter), dtype=torch.float16, device=self.device)
+        w1_svh = alloc((count, local_inter), dtype=torch.float16, device=self.device)
+        w2_trellis = alloc((count, local_inter // 16, latent // 16, w2_tile_width), dtype=torch.int16, device=self.device)
+        w2_suh = alloc((count, local_inter), dtype=torch.float16, device=self.device)
         w2_svh = alloc((count, latent), dtype=torch.float16, device=self.device)
 
         flush_stride = 64
         for idx, expert in enumerate(ids):
             ep = f"{prefix}.experts.{expert}"
-            self._copy(w1_trellis[idx], self._sources[f"{ep}.w1.trellis"], numeric=False)
+            self._copy(w1_trellis[idx], self._sources[f"{ep}.w1.trellis"][:, t_first:t_last, :], numeric=False)
             self._copy(w1_suh[idx], self._sources[f"{ep}.w1.suh"], numeric=False)
-            self._copy(w1_svh[idx], self._sources[f"{ep}.w1.svh"], numeric=False)
+            self._copy(w1_svh[idx], self._sources[f"{ep}.w1.svh"][first:last], numeric=False)
             self._copy(m1_all[idx], self._sources[f"{ep}.w1.mul1"], numeric=False)
-            self._copy(w2_trellis[idx], self._sources[f"{ep}.w2.trellis"], numeric=False)
-            self._copy(w2_suh[idx], self._sources[f"{ep}.w2.suh"], numeric=False)
+            self._copy(w2_trellis[idx], self._sources[f"{ep}.w2.trellis"][t_first:t_last, :, :], numeric=False)
+            self._copy(w2_suh[idx], self._sources[f"{ep}.w2.suh"][first:last], numeric=False)
             self._copy(w2_svh[idx], self._sources[f"{ep}.w2.svh"], numeric=False)
             self._copy(m2_all[idx], self._sources[f"{ep}.w2.mul1"], numeric=False)
             if (idx + 1) % flush_stride == 0:
@@ -989,7 +1030,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
             w2_bits=w2_bits,
             num_experts=count,
             hidden_size=latent,
-            intermediate_size=inter,
+            intermediate_size=local_inter,
             clamp_scale=float(self.config.squared_relu_tanh_clamp_scale),
             codebook="mul1",
         )
@@ -1205,9 +1246,12 @@ class Mistral5WeightLoader(DirectWeightLoader):
 
     def load_lm_head(self, *, temporary: bool = False):
         if self.config.is_hf_exl3:
-            if self.shard.world_size != 1:
-                raise ValueError("Mistral 5 EXL3 lm_head currently supports TP=1 only")
-            return self.load_exl3_linear("lm_head", temporary=temporary)
+            rows = (
+                None
+                if self.shard.world_size == 1
+                else self.shard.partition(self.config.vocab_size, alignment=128)
+            )
+            return self.load_exl3_linear("lm_head", rows=rows, temporary=temporary)
         rows = self.shard.partition(self.config.vocab_size)
         return self.load_bf16_linear("output", rows=rows, temporary=temporary)
 
@@ -1654,29 +1698,63 @@ class Mistral5WeightLoader(DirectWeightLoader):
 
     def _load_hf_exl3_gdp(self, mixer_prefix: str, *, temporary: bool = False) -> GDPWeights:
         gdp = self.config.gdp
-        q_w = self.load_exl3_linear(f"{mixer_prefix}.q_proj", temporary=temporary)
-        k_w = self.load_exl3_linear(f"{mixer_prefix}.k_proj", temporary=temporary)
-        v_w = self.load_exl3_linear(f"{mixer_prefix}.v_proj", temporary=temporary)
-        g_w = self.load_exl3_linear(f"{mixer_prefix}.o_gate_proj", temporary=temporary)
+        sharded = self.shard.world_size > 1
+        head_range = self.shard.partition(gdp.n_v_heads)
+        local_heads = head_range[1] - head_range[0]
+        q_range = self.shard.partition(gdp.q_dim, alignment=max(128, gdp.qk_head_dim) if sharded else gdp.qk_head_dim)
+        k_align = gdp.num_householder * gdp.qk_head_dim
+        k_range = self.shard.partition(gdp.k_dim, alignment=max(128, k_align) if sharded else k_align)
+        v_align = gdp.num_householder * gdp.v_head_dim
+        v_range = self.shard.partition(gdp.v_dim, alignment=max(128, v_align) if sharded else v_align)
+        o_range = self.shard.partition(gdp.output_dim, alignment=max(128, gdp.v_head_dim) if sharded else gdp.v_head_dim)
+        beta_range = self.shard.partition(gdp.beta_dim, alignment=gdp.num_householder)
+
+        local_q = q_range[1] - q_range[0]
+        local_k = k_range[1] - k_range[0]
+        local_v = v_range[1] - v_range[0]
+        local_o = o_range[1] - o_range[0]
+
+        q_w = self.load_exl3_linear(f"{mixer_prefix}.q_proj", rows=q_range if sharded else None, temporary=temporary)
+        k_w = self.load_exl3_linear(f"{mixer_prefix}.k_proj", rows=k_range if sharded else None, temporary=temporary)
+        v_w = self.load_exl3_linear(f"{mixer_prefix}.v_proj", rows=v_range if sharded else None, temporary=temporary)
+        g_w = self.load_exl3_linear(f"{mixer_prefix}.o_gate_proj", rows=o_range if sharded else None, temporary=temporary)
         wqkv_gate = GroupedLinearWeights(
             parts=(q_w, k_w, v_w, g_w),
-            widths=(gdp.q_dim, gdp.k_dim, gdp.v_dim, gdp.output_dim),
+            widths=(local_q, local_k, local_v, local_o),
         )
         w_decay_beta = self._load_cast_bf16_linear_group(
             (f"{mixer_prefix}.decay_proj.weight", f"{mixer_prefix}.beta_proj.weight"),
+            row_ranges=(head_range, beta_range) if sharded else None,
             temporary=temporary,
         )
-        wo = self.load_exl3_linear(f"{mixer_prefix}.o_proj", temporary=temporary)
+        wo = self.load_exl3_linear(f"{mixer_prefix}.o_proj", columns=o_range if sharded else None, temporary=temporary)
         conv_raw = self.load_tensor(f"{mixer_prefix}.conv1d.weight", temporary=True)
         if conv_raw.ndim == 3 and conv_raw.shape[1] == 1:
             conv_raw = conv_raw.squeeze(1)
+        if sharded:
+            k_off = gdp.q_dim
+            v_off = gdp.q_dim + gdp.k_dim
+            conv_raw = torch.cat(
+                (
+                    conv_raw[q_range[0] : q_range[1]],
+                    conv_raw[k_off + k_range[0] : k_off + k_range[1]],
+                    conv_raw[v_off + v_range[0] : v_off + v_range[1]],
+                ),
+                dim=0,
+            )
         conv_bf16 = conv_raw.to(torch.bfloat16).contiguous()
         conv1d = conv_bf16 if temporary else persistent_copy(conv_bf16)
         if not temporary:
             record_numeric_tensor(conv1d)
-        a_log = self._load_fp32_vector(f"{mixer_prefix}.A_log", temporary=temporary)
-        dt_bias = self._load_fp32_vector(f"{mixer_prefix}.dt_bias", temporary=temporary)
-        o_norm = self.load_tensor(f"{mixer_prefix}.o_norm.weight", temporary=temporary)
+        a_log = self._load_fp32_vector(
+            f"{mixer_prefix}.A_log", extent=slice(*head_range) if sharded else None, temporary=temporary
+        )
+        dt_bias = self._load_fp32_vector(
+            f"{mixer_prefix}.dt_bias", extent=slice(*head_range) if sharded else None, temporary=temporary
+        )
+        o_norm = self.load_tensor(
+            f"{mixer_prefix}.o_norm.weight", extent=slice(*o_range) if sharded else None, temporary=temporary
+        )
         return GDPWeights(
             wqkv_gate=wqkv_gate,
             w_decay_beta=w_decay_beta,
@@ -1685,11 +1763,11 @@ class Mistral5WeightLoader(DirectWeightLoader):
             A_log=a_log,
             dt_bias=dt_bias,
             o_norm=o_norm,
-            q_dim=gdp.q_dim,
-            k_dim=gdp.k_dim,
-            v_dim=gdp.v_dim,
-            output_dim=gdp.output_dim,
-            local_heads=gdp.n_v_heads,
+            q_dim=local_q,
+            k_dim=local_k,
+            v_dim=local_v,
+            output_dim=local_o,
+            local_heads=local_heads,
         )
 
     def _load_hf_exl3_sparse_mqa(
@@ -1700,13 +1778,18 @@ class Mistral5WeightLoader(DirectWeightLoader):
         dsa: DSAConfig,
         temporary: bool = False,
     ) -> SparseMQAWeights:
-        q_size = self.config.n_heads * self.config.head_dim
-        kv_size = self.config.n_kv_heads * self.config.head_dim
-        q_w = self.load_exl3_linear(f"{mixer_prefix}.q_proj", temporary=temporary)
+        head_dim = self.config.head_dim
+        sharded = self.shard.world_size > 1
+        q_range = self.shard.partition(
+            self.config.n_heads * head_dim, alignment=max(128, head_dim) if sharded else head_dim
+        )
+        q_size = q_range[1] - q_range[0]
+        kv_size = self.config.n_kv_heads * head_dim
+        q_w = self.load_exl3_linear(f"{mixer_prefix}.q_proj", rows=q_range if sharded else None, temporary=temporary)
         k_w = self.load_exl3_linear(f"{mixer_prefix}.k_proj", temporary=temporary)
         v_w = self.load_exl3_linear(f"{mixer_prefix}.v_proj", temporary=temporary)
         qkv_proj = GroupedLinearWeights(parts=(q_w, k_w, v_w), widths=(q_size, kv_size, kv_size))
-        wo = self.load_exl3_linear(f"{mixer_prefix}.o_proj", temporary=temporary)
+        wo = self.load_exl3_linear(f"{mixer_prefix}.o_proj", columns=q_range if sharded else None, temporary=temporary)
         indexer: DSAIndexerWeights | None = None
         if has_indexer:
             q_norm_w, q_norm_b, k_norm_w, k_norm_b = self.load_tensors(
@@ -1739,7 +1822,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
             indexer=indexer,
             q_size=q_size,
             kv_size=kv_size,
-            local_q_heads=self.config.n_heads,
+            local_q_heads=q_size // head_dim,
         )
 
     def _load_hf_exl3_latent_moe(
@@ -1770,9 +1853,14 @@ class Mistral5WeightLoader(DirectWeightLoader):
         down_proj = self.load_exl3_linear(f"{ffn_prefix}.routed_expert_down_proj", temporary=temporary)
         latent_norm = self.load_tensor(f"{ffn_prefix}.routed_expert_norm.weight", temporary=temporary)
         up_proj = self.load_exl3_linear(f"{ffn_prefix}.routed_expert_up_proj", temporary=temporary)
+        shared_range = (
+            None
+            if self.shard.world_size == 1
+            else self.shard.partition(self.config.moe.shared_intermediate_dim, alignment=128)
+        )
         shared = UngatedMLPWeights(
-            w1=self.load_exl3_linear(f"{ffn_prefix}.shared_w1", temporary=temporary),
-            w2=self.load_exl3_linear(f"{ffn_prefix}.shared_w2", temporary=temporary),
+            w1=self.load_exl3_linear(f"{ffn_prefix}.shared_w1", rows=shared_range, temporary=temporary),
+            w2=self.load_exl3_linear(f"{ffn_prefix}.shared_w2", columns=shared_range, temporary=temporary),
         )
         experts = self.load_exl3_routed_experts(ffn_prefix, expert_ids=expert_ids, temporary=temporary)
         return LatentMoEWeights(
@@ -1811,9 +1899,14 @@ class Mistral5WeightLoader(DirectWeightLoader):
             ffn_norm = self.load_tensor(f"{bp}.ffn_norm.weight", temporary=temporary)
             ffn_conn = self.load_wide_residual(bp, "ffn", temporary=temporary)
             if spec.is_dense_ffn:
+                inter_range = (
+                    None
+                    if self.shard.world_size == 1
+                    else self.shard.partition(self.config.hidden_dim, alignment=128)
+                )
                 ffn = UngatedMLPWeights(
-                    w1=self.load_exl3_linear(f"{bp}.ffn.w1", temporary=temporary),
-                    w2=self.load_exl3_linear(f"{bp}.ffn.w2", temporary=temporary),
+                    w1=self.load_exl3_linear(f"{bp}.ffn.w1", rows=inter_range, temporary=temporary),
+                    w2=self.load_exl3_linear(f"{bp}.ffn.w2", columns=inter_range, temporary=temporary),
                 )
             else:
                 ffn = self._load_hf_exl3_latent_moe(
@@ -1866,7 +1959,12 @@ class Mistral5WeightLoader(DirectWeightLoader):
                 if mtp.norm_strategy == "megatron"
                 else None
             )
-            linear = self.load_exl3_linear("mtp.fc", temporary=temporary)
+            col_range = (
+                None
+                if self.shard.world_size == 1
+                else self.shard.partition(2 * self.config.dim, alignment=128)
+            )
+            linear = self.load_exl3_linear("mtp.fc", columns=col_range, temporary=temporary)
             norm = self.load_tensor("mtp.norm.weight", temporary=temporary)
             lp = f"mtp.layers.{layer_idx}"
             mtp_dsa = mtp.dsa if mtp.dsa is not None else self.config.dsa
