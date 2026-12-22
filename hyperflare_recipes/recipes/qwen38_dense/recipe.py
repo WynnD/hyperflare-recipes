@@ -14,6 +14,7 @@ from typing import Any
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange
 from ignition.errors import UsageError
+from ignition.planning import SUPPORTED_CAPABILITIES
 from ignition.parameters import (
     MixedPrefillParameters,
     ParameterContext,
@@ -54,6 +55,8 @@ VISION_BYTES_4B = VISION_TOWER_BYTES_4B + VISION_INPUT_BYTES
 VISION_BYTES_9B = VISION_TOWER_BYTES_9B + VISION_INPUT_BYTES
 
 _GRAPH_BYTES = 4 << 30
+_AMPERE_CAPABILITIES = ((8, 0), (8, 6))
+_PREPARATION_CAPABILITIES = (*SUPPORTED_CAPABILITIES, *_AMPERE_CAPABILITIES)
 _DRAFT_BYTES_27B = 3_953_666_560
 # Five DFlash2 layers each store key and value FP8 KV rings of [2048, 8, 128].
 _DRAFT_CONTEXT_REGION_BYTES_27B = (2048 * 8 * 128,) * 10
@@ -271,6 +274,13 @@ class Qwen38DenseParameters(RecipeParameters):
                 "--mixed-prefill on qwen38_dense requires --no-speculation;"
                 " DFlash2 requires separate prefill and verification graphs"
             )
+        if self.native_dense_activations.enabled and any(
+            gpu.capability in _AMPERE_CAPABILITIES for gpu in context.gpus
+        ):
+            raise UsageError(
+                "--native-dense-activations is not supported on Ampere (SM80/SM86) GPUs;"
+                " omit it to use automatic activation precision"
+            )
 
     def validate_for_benchmark(self, settings: Any, context: ParameterContext) -> None:
         super().validate_for_benchmark(settings, context)
@@ -456,6 +466,7 @@ RECIPE = Recipe(
     served_model_name="Qwen3.8-27B",
     prepare=prepare,
     usage=usage,
+    preparation_capabilities=_PREPARATION_CAPABILITIES,
     inspect_replacement=_inspect_replacement,
     # Thinking defaults; bounds span thinking/instruct presets: https://huggingface.co/Qwen/Qwen3.8-27B#best-practices.
     sampling_defaults=SamplingDefaults(
@@ -523,6 +534,7 @@ QWEN35_DENSE_RECIPE = Recipe(
     served_model_name="Qwen3.5",
     prepare=prepare,
     usage=usage,
+    preparation_capabilities=_PREPARATION_CAPABILITIES,
     inspect_replacement=_inspect_replacement,
     # Thinking-general defaults; bounds span thinking and instruct presets:
     # https://huggingface.co/Qwen/Qwen3.5-2B#best-practices,
@@ -600,6 +612,7 @@ QWEN35_08B_RECIPE = Recipe(
     served_model_name="Qwen3.5-0.8B",
     prepare=prepare,
     usage=usage,
+    preparation_capabilities=_PREPARATION_CAPABILITIES,
     inspect_replacement=_inspect_replacement,
     # Non-thinking text defaults; bounds span thinking/non-thinking/VL presets:
     # https://huggingface.co/Qwen/Qwen3.5-0.8B.

@@ -20,8 +20,8 @@ PATCHES = 16384
 
 
 def vision_math_mode(device):
-    """Use canonical patch convolution and Torch FlashAttention on SM120."""
-    return "torch_flash" if torch.cuda.get_device_capability(device) == (12, 0) else "flash"
+    """Use canonical patch convolution and Torch FlashAttention on SM80/SM86 and SM120."""
+    return "torch_flash" if torch.cuda.get_device_capability(device) in ((8, 0), (8, 6), (12, 0)) else "flash"
 
 
 @dataclass(frozen=True)
