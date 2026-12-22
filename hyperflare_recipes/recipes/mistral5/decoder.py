@@ -671,7 +671,8 @@ class PreparedMistral5Decoder:
     backed by an isolated ``moe_workspace`` while the main stream concurrently runs
     the mixer, mixer-to-FFN wide-residual transition, and post-mixer shared expert.
     In TP > 1, the side stream executes the collective-free rank-local routed path
-    and joins before the latent-width routed all-reduce on the main stream.
+    and joins after the rank-local shared expert before the coalesced
+    ``[tokens, dim + d_lat]`` MoE all-reduce on the main stream.
     """
 
     def __init__(
@@ -1113,7 +1114,7 @@ class PreparedMistral5Decoder:
                                     reserve_sms=_collective_reserve_sms(mixer.all_reduce.runtime),
                                 )
                         layer_ref = moe_layer
-                        if layer_ref.has_routed_collective:
+                        if layer_ref.has_combined_collective:
                             def _run_side(inputs, outputs, _layer=layer_ref):
                                 _layer.run_routed_local(inputs[0], output=outputs[0])
                         else:
@@ -1313,7 +1314,7 @@ class PreparedMistral5Decoder:
                 if block.routed_task is not None:
                     side_inputs = [shortcut_in, meta.gdp.num_tokens]
                     side_outputs = [
-                        scratch.moe.expert_out if block.moe.has_routed_collective else scratch.moe.routed_output
+                        scratch.moe.expert_out if has_combined else scratch.moe.routed_output
                     ]
                     block.routed_task.launch(streams, side_inputs, side_outputs)
                 elif has_combined:
@@ -1384,10 +1385,7 @@ class PreparedMistral5Decoder:
                         if block.routed_task is not None:
                             assert side_inputs is not None and side_outputs is not None
                             block.routed_task.join(shared_out, side_inputs, side_outputs)
-                            if block.moe.has_routed_collective:
-                                routed_out = block.moe.finish_routed(side_outputs[0])
-                            else:
-                                routed_out = side_outputs[0]
+                            routed_out = side_outputs[0]
                     end_update = routed_out
                     end_extra = shared_out
                 if block.steering is not None:

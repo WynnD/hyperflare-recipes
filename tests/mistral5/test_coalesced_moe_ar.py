@@ -6,9 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import importlib
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -20,6 +18,7 @@ from hyperflare_recipes.components import moe as moe_components
 from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import DMA_PREFILL_TOKENS
 from hyperflare_recipes.components.steering import LayerSteeringV2
+from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
 from hyperflare_recipes.recipes.mistral5 import decoder as m5_decoder
 from hyperflare_recipes.recipes.mistral5 import moe as m5_moe
 from hyperflare_recipes.recipes.mistral5.config import FusedBlockSpec
@@ -30,6 +29,7 @@ from hyperflare_recipes.recipes.mistral5.decoder import (
     _steer_residual_update,
 )
 from hyperflare_recipes.recipes.mistral5.gdp import PreparedGDP
+from hyperflare_recipes.recipes.mistral5.mlp import UngatedMLPScratch
 from hyperflare_recipes.recipes.mistral5.moe import LatentMoEScratch, PreparedLatentMoE
 from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
 
@@ -45,24 +45,6 @@ def _moe_cfg(*, d_lat: int, shared_inter: int = 256, num_experts: int = 8, top_k
         router_bias_space="score",
         expert_latent_rms_norm=True,
     )
-
-
-def _import_bootstrap_with_optional_vocab_stub(monkeypatch: pytest.MonkeyPatch):
-    """Import ``mistral5.bootstrap``, stubbing ``vocabulary_sampling`` only if absent on this revision."""
-    try:
-        return importlib.import_module("hyperflare_recipes.recipes.mistral5.bootstrap")
-    except ModuleNotFoundError as exc:
-        if exc.name != "hyperflare_recipes.components.vocabulary_sampling":
-            raise
-    stub = ModuleType("hyperflare_recipes.components.vocabulary_sampling")
-    stub.NORM_STATS_WORDS = 4
-    stub.PreparedVocabularyBlockVerification = object
-    stub.PreparedVocabularySoftmax = object
-    stub.sampling_policy_uses_filters = lambda *_a, **_kw: False
-    stub.verification_summary_words = lambda max_width: max(1, int(max_width)) * 4
-    monkeypatch.setitem(sys.modules, "hyperflare_recipes.components.vocabulary_sampling", stub)
-    sys.modules.pop("hyperflare_recipes.recipes.mistral5.bootstrap", None)
-    return importlib.import_module("hyperflare_recipes.recipes.mistral5.bootstrap")
 
 
 def _fake_experts() -> SimpleNamespace:
@@ -373,6 +355,40 @@ def test_coalesced_side_stream_aot_functionalization_no_aliasing_error() -> None
     assert len(list(traced_graphs[0].graph.nodes)) > 0
 
 
+def test_ungated_mlp_scratch_output_device_validation_with_buffer_pools() -> None:
+    """UngatedMLPScratch.allocate validates output device against pooled allocations, including meta probes."""
+
+    class _Pool:
+        def __init__(self, device: str) -> None:
+            self._device = torch.device(device)
+
+        def zeros(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+            if self._device.type == "meta":
+                return torch.empty(shape, dtype=dtype, device="meta")
+            return torch.zeros(shape, dtype=dtype, device=self._device)
+
+    cpu_pool = _Pool("cpu")
+    meta_pool = _Pool("meta")
+
+    # Matching device with real buffer pool succeeds.
+    cpu_out = torch.zeros((4, 32), dtype=torch.bfloat16, device="cpu")
+    scr_cpu = UngatedMLPScratch.allocate(4, 32, 64, "cpu", buffers=cpu_pool, output=cpu_out)
+    assert scr_cpu.output is cpu_out
+
+    # Meta-device probe pool (used to measure overlay slab size) accepts a meta-device output override.
+    meta_out = torch.empty((4, 32), dtype=torch.bfloat16, device="meta")
+    scr_meta = UngatedMLPScratch.allocate(4, 32, 64, "cpu", buffers=meta_pool, output=meta_out)
+    assert scr_meta.output is meta_out
+
+    # Mismatched output device against a real buffer pool fails fast.
+    with pytest.raises(ValueError, match="target device"):
+        UngatedMLPScratch.allocate(4, 32, 64, "cpu", buffers=cpu_pool, output=meta_out)
+
+    # Mismatched output device against a meta probe pool also fails fast.
+    with pytest.raises(ValueError, match="target device"):
+        UngatedMLPScratch.allocate(4, 32, 64, "cpu", buffers=meta_pool, output=cpu_out)
+
+
 # ---------------------------------------------------------------------------
 # 2. PreparedLatentMoE validation, single collective call, and numerical parity
 # ---------------------------------------------------------------------------
@@ -417,7 +433,7 @@ def test_prepared_latent_moe_tp_validation_and_single_rank_guard(monkeypatch: py
     assert init_records[0]["name"] == "m5.good.combined_all_reduce"
     assert init_records[0]["source_shape"] == (4, 48)
     assert layer.has_combined_collective is True
-    assert layer.has_routed_collective is True
+    assert not hasattr(layer, "has_routed_collective")
 
     # Calling single-branch reducing helpers directly on TP > 1 raises RuntimeError.
     with pytest.raises(RuntimeError, match="coalesces shared and routed reductions"):
@@ -752,7 +768,6 @@ def test_collective_runtimes_covers_coalesced_moe_bytes_and_alignments(
 ) -> None:
     """Oneshot, DMA, tiered-offload, and RoCE runtimes cover M * (dim + d_lat) BF16 payloads."""
     del variant
-    m5_bootstrap = _import_bootstrap_with_optional_vocab_stub(monkeypatch)
 
     # Verify transport alignment invariants for Nano (3840) and Flash (7168).
     combined_width = dim + d_lat

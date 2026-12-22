@@ -207,12 +207,13 @@ class UngatedMLPScratch:
         def make(width: int) -> torch.Tensor:
             return make_tensor((tokens, width), torch.bfloat16)
 
+        projected = make(intermediate)
         if output is not None:
             if (
                 output.shape != (tokens, hidden)
                 or output.dtype != torch.bfloat16
                 or not output.is_contiguous()
-                or (buffers is None and output.device != torch.device(device))
+                or output.device != projected.device
             ):
                 raise ValueError(
                     "UngatedMLPScratch output override must be contiguous BF16 [tokens, hidden] on target device"
@@ -228,7 +229,7 @@ class UngatedMLPScratch:
         )
         need_inter = (w2_mx is None) if allocate_intermediate is None else bool(allocate_intermediate)
         inter = make(intermediate) if need_inter else None
-        return cls(make(intermediate), inter, out_buf, w2_mx=w2_mx)
+        return cls(projected, inter, out_buf, w2_mx=w2_mx)
 
     def rows(self, tokens: int) -> UngatedMLPScratch:
         if type(tokens) is not int or not 0 < tokens <= self.output.shape[0]:

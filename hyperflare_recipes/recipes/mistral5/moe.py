@@ -647,10 +647,6 @@ class PreparedLatentMoE:
         self._combined_functional = False
 
     @property
-    def has_routed_collective(self) -> bool:
-        return self.combined_all_reduce is not None
-
-    @property
     def has_combined_collective(self) -> bool:
         return self.combined_all_reduce is not None
 
@@ -775,7 +771,7 @@ class PreparedLatentMoE:
         num_valid_tokens: torch.Tensor | None = None,
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Execute the full routed branch (router -> latent down -> experts -> norm -> up)."""
+        """Execute the full routed branch on single-rank execution (router -> latent down -> experts -> norm -> up)."""
         local = self.run_routed_local(shortcut_source, num_valid_tokens=num_valid_tokens)
         return self.finish_routed(local, output=output)
 
