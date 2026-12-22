@@ -1746,7 +1746,6 @@ class _SpeculativeContext:
             name="mistral5.mtp",
             context=None if self.mtp_local_window is not None else context,
         )
-        self.max_decode_batch = max_decode_batch
         self.max_conv_batch = max(
             max_decode_batch,
             int(requests.capacity) if max_conv_batch is None else int(max_conv_batch),
@@ -1817,19 +1816,20 @@ class _SpeculativeContext:
 
     def conv_state_for_batch(self, batch: int, max_width: int) -> ConvSpeculativeState:
         """Return the shared max-batch ``h0``-only conv snapshot state across all speculative rounds."""
-        existing = getattr(self, "shared_conv_state", None)
+        existing = self.shared_conv_state
         if existing is not None:
             if batch > existing.max_seqs:
                 raise ValueError(
                     f"requested batch={batch} exceeds shared ConvSpeculativeState capacity {existing.max_seqs}"
                 )
+            if max_width > existing.max_width:
+                raise ValueError(
+                    f"requested max_width={max_width} exceeds shared ConvSpeculativeState max_width {existing.max_width}"
+                )
             return existing
         cfg = self.weights.config
         conv_dim = cfg.gdp.conv_dim // self.weights.shard.world_size
-        capacity = max(
-            int(getattr(self, "max_conv_batch", getattr(self, "max_decode_batch", batch))),
-            batch,
-        )
+        capacity = max(int(self.max_conv_batch), batch)
         state = ConvSpeculativeState(
             num_layers=cfg.num_gdp_blocks,
             max_seqs=capacity,

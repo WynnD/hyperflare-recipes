@@ -440,7 +440,6 @@ def test_speculative_context_shares_single_conv_state_across_batch_capacities_cp
     ctx.weights = SimpleNamespace(config=cfg, shard=TensorParallelShard(0, 1))
     ctx.pool = pool
     ctx.max_width = 4
-    ctx.max_decode_batch = 32
     ctx.max_conv_batch = 64
     ctx.shared_conv_state = None
     ctx._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
@@ -458,6 +457,8 @@ def test_speculative_context_shares_single_conv_state_across_batch_capacities_cp
 
     with pytest.raises(ValueError, match="exceeds shared ConvSpeculativeState capacity"):
         ctx.conv_state_for_batch(batch=128, max_width=4)
+    with pytest.raises(ValueError, match="exceeds shared ConvSpeculativeState max_width"):
+        ctx.conv_state_for_batch(batch=4, max_width=8)
 
 
 @pytest.mark.parametrize(
@@ -543,7 +544,6 @@ def test_speculative_context_conv_state_covers_width_one_batches_above_max_decod
         ctx_kwargs["max_conv_batch"] = max((b for b, _ in shapes), default=slots)
 
     ctx = _SpeculativeContext(weights, pool, requests, inputs, **ctx_kwargs)
-    assert ctx.max_decode_batch == decode_caps[-1]
     assert ctx.max_conv_batch == slots
 
     ordered = sorted(shapes, key=lambda shape: shape[0] * shape[1], reverse=True)
@@ -940,7 +940,15 @@ def test_triton_conv_rollback_kernels_compile_offline_sm120_cpu() -> None:
             target=target,
             options={"num_warps": 4},
         )
-        assert ".local" not in compiled.asm["ptx"]
+        ptx = compiled.asm["ptx"]
+        assert ".local" not in ptx
+        if pos_s == 1:
+            ptx_lines = ptx.splitlines()
+            bar_idxs = [i for i, line in enumerate(ptx_lines) if "bar.sync" in line]
+            ld_idxs = [i for i, line in enumerate(ptx_lines) if "ld.global" in line]
+            st_idxs = [i for i, line in enumerate(ptx_lines) if "st.global" in line]
+            assert bar_idxs and ld_idxs and st_idxs
+            assert max(ld_idxs) < max(bar_idxs) < min(st_idxs)
 
     cm_sig = {
         "conv_base_addrs_ptr": "*i64",

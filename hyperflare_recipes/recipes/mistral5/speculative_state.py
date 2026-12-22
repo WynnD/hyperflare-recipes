@@ -370,7 +370,9 @@ def _rollback_conv_tail_32l_kernel(
 
     if POS_STRIDE == 1:
         # Coalesced 2D [BLOCK_C, 4] tile across contiguous position columns.
-        # Every channel belongs to one program and all reads finish before writing dst_slot.
+        # Dim 1 (p) is distributed across threads, so the CTA barrier before
+        # storing ensures every read of conv_state[src_slot] completes before
+        # any thread overwrites conv_state[dst_slot] on the in-place path.
         p = tl.arange(0, 4).to(tl.int64)
         p_mask = p < STATE_LEN
         mask_2d = c_mask[:, None] & p_mask[None, :]
@@ -390,6 +392,7 @@ def _rollback_conv_tail_32l_kernel(
         else:
             shift = (k - 1).to(tl.int64)
             vals = tl.load(base_ptr + src_row_offs + (shift + p)[None, :], mask=mask_2d, other=0.0)
+        tl.debug_barrier()
         tl.store(base_ptr + dst_offs, vals, mask=mask_2d)
     else:
         src_base = src_slot * slot_stride + c * CHAN_STRIDE
