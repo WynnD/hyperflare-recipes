@@ -548,6 +548,7 @@ class PreparedLatentMoE:
             activation_mode=activation_mode,
             encoded=shared_encoded,
             w2_mx=scratch.shared.w2_mx,
+            enable_pdl=(shared_workspace is None or shared_workspace is routed_workspace),
         )
         self.shared_all_reduce = (
             PreparedAllReduce(

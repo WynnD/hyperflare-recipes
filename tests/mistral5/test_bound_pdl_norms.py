@@ -438,6 +438,27 @@ def test_prepared_ungated_mlp_wires_rhs_prefetch_block_cols_and_pdl(
     assert qproj_calls[0]["rhs_prefetch_ready"] is False
     assert qproj_calls[1]["rhs_prefetch_ready"] is True
 
+    # Overlapped MoE shared experts opt out via enable_pdl=False (disabling both launch_pdl and rhs_prefetch_ready).
+    qproj_calls.clear()
+    mlp_nopdl = m5_mlp.PreparedUngatedMLP(
+        src,
+        fake_w,
+        fake_w,
+        proj,
+        None,
+        out,
+        session=SimpleNamespace(),
+        name="block0.shared_overlap",
+        workspace=SimpleNamespace(),
+        encoded=fake_encoded,
+        w2_mx=fake_w2_mx,
+        enable_pdl=False,
+    )
+    assert qproj_calls[0]["rhs_prefetch_ready"] is False
+    assert qproj_calls[1]["rhs_prefetch_ready"] is False
+    assert mlp_nopdl._fused_options["ENABLE_PDL"] is False
+    assert "launch_pdl" not in mlp_nopdl._fused_options
+
 
 def test_prepared_ungated_mlp_unfused_small_m_uses_256_block_and_2_warps(monkeypatch) -> None:
     """Unfused PreparedUngatedMLP selects BLOCK_SIZE=256 and num_warps=2 for small element counts."""
@@ -486,8 +507,13 @@ def test_prepared_latent_moe_uses_prepared_rmsnorm_and_rebinds_on_functional(mon
     monkeypatch.setattr(m5_moe, "UnquantizedProjection", lambda *a, **kw: SimpleNamespace(functional=lambda **_f: None))
     monkeypatch.setattr(m5_moe, "prepare_projection", lambda *a, **kw: SimpleNamespace(functional=lambda **_f: None))
     monkeypatch.setattr(m5_moe, "PreparedRouter", lambda *a, **kw: SimpleNamespace(functional=lambda **_f: None))
+    shared_mlp_calls: list[dict[str, object]] = []
     monkeypatch.setattr(m5_moe, "PreparedRMSNorm", fake_rms_norm)
-    monkeypatch.setattr(m5_moe, "PreparedUngatedMLP", lambda *a, **kw: SimpleNamespace(functional=lambda **_f: None))
+    monkeypatch.setattr(
+        m5_moe,
+        "PreparedUngatedMLP",
+        lambda *a, **kw: (shared_mlp_calls.append(dict(kw)), SimpleNamespace(functional=lambda **_f: None))[1],
+    )
 
     moe_cfg = SimpleNamespace(
         num_experts=8,
@@ -545,9 +571,25 @@ def test_prepared_latent_moe_uses_prepared_rmsnorm_and_rebinds_on_functional(mon
     assert len(rmsnorm_calls) == 1
     assert rmsnorm_calls[0]["eps"] == 1e-5
     assert rmsnorm_calls[0]["name"] == "block3.moe.routed_norm"
+    assert shared_mlp_calls[-1]["enable_pdl"] is True
 
     layer.functional(session=session)
     assert layer.routed_norm is functional_norm
+
+    # Overlapped Shortcut MoE uses distinct routed and shared workspaces and disables shared_mlp PDL.
+    m5_moe.PreparedLatentMoE(
+        weights,
+        moe_cfg,
+        src,
+        src,
+        scratch,
+        session=session,
+        name="block3.moe_overlap",
+        routed_workspace=SimpleNamespace(tag="routed_ws"),
+        shared_workspace=SimpleNamespace(tag="shared_ws"),
+        norm_eps=1e-5,
+    )
+    assert shared_mlp_calls[-1]["enable_pdl"] is False
 
 
 def test_prepared_gdp_wires_rhs_prefetch_ready_on_mxfp8_wo(monkeypatch) -> None:

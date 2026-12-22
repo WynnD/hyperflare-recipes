@@ -88,9 +88,6 @@ def _clamped_relu2_mxfp8_kernel(
     groups_global = col_block * sf_groups + groups_local
     sf_k: tl.constexpr = WIDTH // 32
 
-    if ENABLE_PDL:
-        tl.extra.cuda.gdc_wait()
-
     if row >= num_tokens:
         sf_offs = (
             (row // 128) * (K_TILES * 512)
@@ -104,6 +101,9 @@ def _clamped_relu2_mxfp8_kernel(
         if ENABLE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
         return
+
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
 
     col_base = col_block * BLOCK_COLS
     offs_2d = groups_local[:, None] * 32 + tl.arange(0, 32)[None, :]
@@ -286,6 +286,7 @@ class PreparedUngatedMLP:
         activation_mode: str = "auto",
         encoded=None,
         w2_mx: MXFP8Activation | None = None,
+        enable_pdl: bool = True,
     ) -> None:
         if clamp_scale <= 0.0:
             raise ValueError(f"clamp_scale must be positive, got {clamp_scale!r}")
@@ -329,7 +330,7 @@ class PreparedUngatedMLP:
         width = int(projected.shape[1])
         self._tokens = tokens
         self._width = width
-        use_pdl = supports_triton_pdl(source.device)
+        use_pdl = bool(enable_pdl) and supports_triton_pdl(source.device)
         self._fuse_w2_mxfp8 = (
             workspace is not None
             and tokens > 0
@@ -346,7 +347,12 @@ class PreparedUngatedMLP:
         self.intermediate = intermediate
         self.w2_mx: MXFP8Activation | None = None
         self.w1 = make_projection(
-            source, w1_weight, projected, ".w1", preencoded=encoded, rhs_prefetch_ready=encoded is not None
+            source,
+            w1_weight,
+            projected,
+            ".w1",
+            preencoded=encoded,
+            rhs_prefetch_ready=bool(enable_pdl) and (encoded is not None),
         )
         if self._fuse_w2_mxfp8:
             if w2_mx is not None and w2_mx.values.shape == (tokens, width):
@@ -359,7 +365,7 @@ class PreparedUngatedMLP:
                 output,
                 ".w2",
                 preencoded=self.w2_mx.as_mxfp8_rows(),
-                rhs_prefetch_ready=True,
+                rhs_prefetch_ready=bool(enable_pdl),
             )
             block_cols = _mxfp8_block_cols(width)
             k_tiles = width // 128
