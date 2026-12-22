@@ -64,10 +64,10 @@ def test_clamped_relu2_launch_config_scales_for_small_m(
 @pytest.mark.parametrize("pdl_supported", [False, True])
 def test_prepared_wide_write_dual_read_wires_pdl_and_store_flags(monkeypatch, pdl_supported: bool) -> None:
     """PreparedWideWriteDualRead propagates WRITE_SCALE_ROWS, STORE_STREAMS, ENABLE_PDL, and launch_pdl."""
-    seen: list[dict[str, object]] = []
+    seen: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
-    def fake_prepare_triton(_kernel, _args, _grid, **options):
-        seen.append(dict(options))
+    def fake_prepare_triton(_kernel, args, _grid, **options):
+        seen.append((tuple(args), dict(options)))
         return SimpleNamespace(compiled=object())
 
     monkeypatch.setattr(m5_wide, "prepare_triton", fake_prepare_triton)
@@ -89,18 +89,20 @@ def test_prepared_wide_write_dual_read_wires_pdl_and_store_flags(monkeypatch, pd
         write_scale_rows=False,
         store_streams=False,
     )
+    warm_args, warm_opts = seen[-1]
+    assert warm_args[17] is streams
     assert pw.options["WRITE_SCALE_ROWS"] is False
     assert pw.options["STORE_STREAMS"] is False
     assert pw.options["ENABLE_PDL"] is pdl_supported
-    assert seen[-1]["WRITE_SCALE_ROWS"] is False
-    assert seen[-1]["STORE_STREAMS"] is False
-    assert seen[-1]["ENABLE_PDL"] is pdl_supported
+    assert warm_opts["WRITE_SCALE_ROWS"] is False
+    assert warm_opts["STORE_STREAMS"] is False
+    assert warm_opts["ENABLE_PDL"] is pdl_supported
     if pdl_supported:
         assert pw.options["launch_pdl"] is True
-        assert seen[-1]["launch_pdl"] is True
+        assert warm_opts["launch_pdl"] is True
     else:
         assert "launch_pdl" not in pw.options
-        assert "launch_pdl" not in seen[-1]
+        assert "launch_pdl" not in warm_opts
 
 
 def test_prepared_wide_write_dual_read_cpu_store_streams_false_leaves_input_untouched() -> None:
@@ -780,7 +782,7 @@ def test_mlp_clamped_relu2_and_mxfp8_256_block_pdl_parity_cuda(tokens: int, widt
 
 
 @_CUDA_SKIP
-@pytest.mark.parametrize("latent_dim", [512, 768])
+@pytest.mark.parametrize("latent_dim", [512, 768, 1536])
 def test_moe_routed_norm_prepared_rmsnorm_parity_cuda(latent_dim: int) -> None:
     """PreparedRMSNorm matches rms_norm_ref in bound and functional modes for Mistral 5 latent widths."""
     from b12x.preparation import PreparationSession

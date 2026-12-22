@@ -964,7 +964,7 @@ class PreparedWideWriteDualRead:
         mx2 = allocate_mxfp8_activation(tokens, hidden, dev) if self.emit_mxfp8_2 else None
         upd = streams if update is None else update
         ext = streams if extra_update is None else extra_update
-        new_s = torch.empty_like(streams) if self.write else streams
+        new_s = torch.empty_like(streams) if (self.write and self.store_streams) else streams
         warm_args = (
             streams,
             self.read_logit_1,

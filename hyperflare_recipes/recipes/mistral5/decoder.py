@@ -64,12 +64,12 @@ def _gather_rows_bf16_kernel(
     ENABLE_PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
-    idx = tl.load(indices_ptr + row).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < HIDDEN
-    valid = (idx >= 0) & (idx < SRC_ROWS)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
+    idx = tl.load(indices_ptr + row).to(tl.int64)
+    valid = (idx >= 0) & (idx < SRC_ROWS)
     val = tl.load(src_ptr + idx * src_row_stride + cols, mask=mask & valid, other=0.0)
     tl.store(dst_ptr + row * dst_row_stride + cols, val, mask=mask)
     if ENABLE_PDL:

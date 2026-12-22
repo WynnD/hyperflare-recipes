@@ -252,7 +252,7 @@ def test_gated_norm_ignores_nan_in_inactive_rows():
     assert (bases[2] != 255).all()
 
 
-@pytest.mark.parametrize(("rows", "heads"), [(1, 6), (1, 10), (1, 12), (8, 20), (32, 24), (256, 40)])
+@pytest.mark.parametrize(("rows", "heads"), [(1, 6), (1, 10), (1, 12), (8, 20), (32, 24), (256, 6), (256, 10), (256, 40)])
 def test_gated_norm_dim64_adaptive_tiling_and_mxfp8_exact_boundaries(rows, heads):
     from b12x.quantization import mxfp8
     from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
@@ -307,3 +307,45 @@ def test_gated_norm_dim64_adaptive_tiling_and_mxfp8_exact_boundaries(rows, heads
     got_mma = encoded.scale_mma.view(torch.uint8).permute(2, 1, 0, 4, 3, 5).reshape(-1, groups)[:rows]
     ref_mma = ref_encoded.scale_mma.view(torch.uint8).permute(2, 1, 0, 4, 3, 5).reshape(-1, groups)[:rows]
     assert torch.equal(got_mma, ref_mma)
+
+
+def test_gated_norm_mxfp8_propagates_live_row_nans():
+    from b12x.quantization import mxfp8
+    from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
+
+    rows, heads, dim = 16, 4, 64
+    torch.manual_seed(7)
+    hidden = torch.randn((rows, heads, dim), device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn_like(hidden)
+    weight = torch.ones((heads, dim), device="cuda", dtype=torch.bfloat16)
+    live = torch.tensor([8], dtype=torch.int32, device="cuda")
+
+    # Inject a single NaN in a live gate lane (row 0, head 0, lane 5) and a live hidden NaN (row 1, head 1).
+    gate[0, 0, 5] = float("nan")
+    hidden[1, 1, 0] = float("nan")
+    # Inactive row NaNs must remain zeroed.
+    hidden[8:] = float("nan")
+    gate[8:] = float("nan")
+
+    shapes = mxfp8.dense_rows_storage_shapes(rows, heads * dim)
+    bases = tuple(
+        torch.zeros(shape, dtype=dtype, device="cuda")
+        for shape, dtype in zip(shapes, (torch.float8_e4m3fn, torch.uint8, torch.uint8), strict=True)
+    )
+    encoded = mxfp8.dense_rows_from_bases(*bases)
+    norm = PreparedGatedRMSNorm(
+        hidden, gate, weight, None, live,
+        eps=1e-5, round_normalized=False, activation="silu", norm_before_gate=True, encoded=encoded,
+    )
+    norm()
+    torch.cuda.synchronize()
+
+    vals_u8 = encoded.values.view(torch.uint8).view(rows, heads, dim)
+    # E4M3 NaN encoding is 0x7F (or 0xFF with sign bit); check via float conversion.
+    vals_f32 = encoded.values.float().view(rows, heads, dim)
+    assert torch.isnan(vals_f32[0, 0, 5])
+    assert torch.isfinite(vals_f32[0, 0, :5]).all()
+    assert torch.isfinite(vals_f32[0, 0, 6:]).all()
+    assert torch.isnan(vals_f32[1, 1]).all()
+    assert torch.isfinite(vals_f32[2:8]).all()
+    assert not vals_u8[8:].any()
