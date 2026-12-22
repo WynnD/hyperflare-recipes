@@ -887,3 +887,75 @@ def test_collective_runtimes_covers_coalesced_moe_bytes_and_alignments(
         )
         offload_oneshot_bytes = int(offload_oneshot_calls[0]["max_tokens"]) * dim * 2
         assert offload_oneshot_bytes >= prefill_chunk * combined_width * 2
+
+
+def test_collective_runtimes_covers_coalesced_packed_and_mixed_prefill_shapes_cpu(monkeypatch) -> None:
+    """Packed and mixed prefill graphs route to coalesced-sized one-shot and DMA collectives."""
+    from hyperflare_recipes.components.mixed_batch import mixed_token_capacity
+    from hyperflare_recipes.parameters import PackedPrefillParameters
+    from ignition.parameters import MixedPrefillParameters
+
+    dim, d_lat = 3072, 768
+    combined_width = dim + d_lat
+    params = replace(
+        RECIPE.parameters,
+        max_concurrency=8,
+        prefill_chunk=1024,
+        vision=replace(RECIPE.parameters.vision, language_model_only=True),
+        packed_prefill=PackedPrefillParameters(enabled=True),
+        mixed_prefill=MixedPrefillParameters(enabled=True),
+    )
+    cfg = m5_bootstrap.PreparationConfig(parameters=params, devices=(0, 1))
+    assert cfg.packed_prefill_shapes
+    assert cfg.mixed_shapes
+    assert cfg.mixed_max_tokens > cfg.prefill_chunk_size
+    model_cfg = SimpleNamespace(
+        dim=dim,
+        unemb_logits_in_fp32=True,
+        moe=SimpleNamespace(expert_latent_dim=d_lat),
+    )
+
+    oneshot_calls: list[dict[str, object]] = []
+    dma_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_all_reduce_runtime",
+        lambda _g, _d, **kw: oneshot_calls.append(kw) or SimpleNamespace(kind="oneshot"),
+    )
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_prefill_dma_all_reduce_runtime",
+        lambda _g, _d, **kw: dma_calls.append(kw) or SimpleNamespace(kind="dma"),
+    )
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_all_gather_runtime",
+        lambda _g, _d, **kw: SimpleNamespace(kind="gather"),
+    )
+
+    collective, prefill_collective, _, _ = m5_bootstrap._collective_runtimes(
+        cfg,
+        model_cfg,
+        slots=cfg.request_capacity,
+        world_size=2,
+        group=object(),
+        device=torch.device("cpu"),
+        coordinator=SimpleNamespace(spans_hosts=False),
+        core_storage=SimpleNamespace(peer_storage=object()),
+    )
+
+    oneshot_bytes = int(oneshot_calls[0]["max_tokens"]) * dim * 2
+    dma_bytes = int(dma_calls[0]["max_tokens"]) * dim * 2
+    all_shapes = [
+        *(packed for _, _, packed in cfg.packed_prefill_shapes),
+        *(mixed_token_capacity(b, w, p_cap) for _, b, w, p_cap in cfg.mixed_shapes),
+    ]
+    assert any(t < DMA_PREFILL_TOKENS for t in all_shapes)
+    assert any(t >= DMA_PREFILL_TOKENS for t in all_shapes)
+    for tokens in all_shapes:
+        routed = m5_bootstrap._prefill_collective_runtime(tokens, collective, prefill_collective)
+        needed_bytes = tokens * combined_width * 2
+        if routed is prefill_collective:
+            assert dma_bytes >= needed_bytes
+        else:
+            assert oneshot_bytes >= needed_bytes
