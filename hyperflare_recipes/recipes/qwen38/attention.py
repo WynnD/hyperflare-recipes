@@ -514,6 +514,7 @@ class PreparedAttention:
             input_encoded is not None
             and dense_activation_mode != "a16"
             and not sm103.is_sm103(source.device)
+            and (source.device.type != "cuda" or torch.cuda.get_device_capability(source.device)[0] >= 12)
             and isinstance(qkv_weight, MXFP8LinearWeight)
             and isinstance(index_weight, MXFP8LinearWeight)
         ):
