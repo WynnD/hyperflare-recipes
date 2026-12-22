@@ -466,6 +466,7 @@ class QwenWeightLoader(DirectWeightLoader):
         across layers requires serialized execution on one CUDA stream.
         """
         self._require_open()
+        import torch
         from ignition.preparation.quantization import expert_format
 
         g = self.geometry
@@ -482,6 +483,16 @@ class QwenWeightLoader(DirectWeightLoader):
             mode = "a16"
             if use_a4_prefill:
                 activation_options["a4_prefill"] = True
+        elif (
+            self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device)[0] < 12
+            and fmt in ("nvfp4", "nvfp4_csf", "mxfp4")
+            and mode != "a16"
+        ):
+            # Pre-SM120 GPUs (Ampere SM80/SM86) lack hardware FP4/FP8 MoE MMA;
+            # execute NVFP4/MXFP4 routed experts through the W4A16 kernel path.
+            mode = "a16"
+            use_a4_prefill = False
         if self.expert_scale_compression is not None:
             if fmt not in ("nvfp4", "nvfp4_csf"):
                 raise ValueError("Qwen expert scale compression requires NVFP4 routed experts")
