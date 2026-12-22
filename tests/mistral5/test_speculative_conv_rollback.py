@@ -5,11 +5,8 @@
 
 from __future__ import annotations
 
-import importlib
-import importlib.util
 import os
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,6 +14,7 @@ import triton
 
 from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
 from hyperflare_recipes.recipes.mistral5 import speculative_state as m5_spec
 from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
 from hyperflare_recipes.recipes.mistral5.decoder import Mistral5Metadata
@@ -28,29 +26,8 @@ from hyperflare_recipes.recipes.mistral5.speculative_state import (
     _rollback_conv_tail_32l_kernel,
     _snapshot_conv_history_32l_kernel,
 )
+from ignition.components.capacity import request_capacity, speculative_shapes
 from ignition.components.sampling import RUNNING, DeviceRequestState
-
-
-def _import_mistral5_bootstrap(monkeypatch):
-    """Import ``mistral5.bootstrap``, isolating tests from optional ``vocabulary_sampling`` absence."""
-    mod_name = "hyperflare_recipes.components.vocabulary_sampling"
-    boot_name = "hyperflare_recipes.recipes.mistral5.bootstrap"
-    if mod_name not in sys.modules and importlib.util.find_spec(mod_name) is None:
-        stub = ModuleType(mod_name)
-        stub.NORM_STATS_WORDS = 0
-        stub.PreparedVocabularyBlockVerification = object
-        stub.PreparedVocabularySoftmax = object
-        stub.sampling_policy_uses_filters = lambda *_a, **_kw: False
-        stub.verification_summary_words = lambda *_a, **_kw: 0
-        monkeypatch.setitem(sys.modules, mod_name, stub)
-        prev_boot = sys.modules.pop(boot_name, None)
-        mod = importlib.import_module(boot_name)
-        sys.modules.pop(boot_name, None)
-        if prev_boot is not None:
-            sys.modules[boot_name] = prev_boot
-        monkeypatch.setitem(sys.modules, boot_name, mod)
-        return mod
-    return importlib.import_module(boot_name)
 
 
 def _tiny_mistral5_config() -> Mistral5Config:
@@ -446,9 +423,8 @@ def test_tail_only_matches_full_snapshot_across_is_fresh_and_all_k_cpu(max_width
 
 
 def test_speculative_context_shares_single_conv_state_across_batch_capacities_cpu(monkeypatch) -> None:
-    """_SpeculativeContext.conv_state_for_batch allocates one max_decode_batch tail_only state shared by all capacities."""
-    bootstrap = _import_mistral5_bootstrap(monkeypatch)
-    _SpeculativeContext = bootstrap._SpeculativeContext
+    """_SpeculativeContext.conv_state_for_batch allocates one max_conv_batch tail_only state shared by all capacities."""
+    _SpeculativeContext = m5_bootstrap._SpeculativeContext
     cfg = _tiny_mistral5_config()
     pool = Mistral5StatePool.for_model(cfg, slots=4, pages=4, device="cpu", speculative_tokens=3, include_mtp=True)
 
@@ -464,9 +440,9 @@ def test_speculative_context_shares_single_conv_state_across_batch_capacities_cp
     ctx.weights = SimpleNamespace(config=cfg, shard=TensorParallelShard(0, 1))
     ctx.pool = pool
     ctx.max_width = 4
-    ctx.max_decode_batch = 64
+    ctx.max_decode_batch = 32
+    ctx.max_conv_batch = 64
     ctx.shared_conv_state = None
-    ctx.conv_states_by_batch = {}
     ctx._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
 
     capacities = (1, 2, 4, 8, 16, 32, 64)
@@ -479,10 +455,106 @@ def test_speculative_context_shares_single_conv_state_across_batch_capacities_cp
     assert shared.snapshot.shape == (cfg.num_gdp_blocks, 64, 1, cfg.gdp.conv_dim)
     assert shared.verify_inputs is None
     assert compile_calls == ["_snapshot_conv_history_32l_kernel", "_rollback_conv_tail_32l_kernel"]
-    assert len(dict.fromkeys(ctx.conv_states_by_batch.values())) == 1
 
     with pytest.raises(ValueError, match="exceeds shared ConvSpeculativeState capacity"):
         ctx.conv_state_for_batch(batch=128, max_width=4)
+
+
+@pytest.mark.parametrize(
+    ("max_concurrency", "widths", "token_capacity"),
+    [
+        (16, (1, 2, 4), 24),
+        (16, (1, 4), 32),
+        (16, (1, 2, 4, 8), 16),
+        (64, (1, 2, 4), 64),
+        (8, (1, 2, 4), 8),
+    ],
+)
+@pytest.mark.parametrize("pass_explicit_max_spec_batch", [False, True])
+def test_speculative_context_conv_state_covers_width_one_batches_above_max_decode_batch_cpu(
+    monkeypatch,
+    max_concurrency: int,
+    widths: tuple[int, ...],
+    token_capacity: int,
+    pass_explicit_max_spec_batch: bool,
+) -> None:
+    """_SpeculativeContext sizes shared conv snapshot to cover width-1 rounds above max_decode_batch."""
+    _SpeculativeContext = m5_bootstrap._SpeculativeContext
+    BatchInputs = m5_bootstrap.BatchInputs
+    cfg = _tiny_mistral5_config()
+    slots = request_capacity(max_concurrency)
+    shapes = speculative_shapes(max_concurrency, widths, token_capacity)
+    max_width = max(widths)
+    decode_caps = tuple(sorted({b for b, w in shapes if w > 1}))
+    absorb_caps = tuple(sorted({b * w for b, w in shapes}))
+    assert decode_caps and decode_caps[-1] < slots
+
+    device = torch.device("cpu")
+    pool = Mistral5StatePool.for_model(
+        cfg,
+        slots=4,
+        pages=4,
+        device=device,
+        speculative_tokens=max_width - 1,
+        include_mtp=True,
+    )
+    requests = DeviceRequestState.allocate(device, vocab_size=cfg.vocab_size, capacity=slots)
+    inputs = BatchInputs.allocate(16, 4, device, capacity=slots)
+    weights = SimpleNamespace(
+        config=cfg,
+        shard=TensorParallelShard(0, 1),
+        mtp=SimpleNamespace(draft_head=None, global_kv_tap=None),
+        embedding=None,
+        lm_head=None,
+    )
+
+    def _fake_prepare_triton(kernel, args, grid, **opts):
+        name = getattr(kernel, "__name__", str(kernel))
+        return SimpleNamespace(compiled=f"compiled:{name}")
+
+    monkeypatch.setattr(m5_spec, "prepare_triton", _fake_prepare_triton)
+    monkeypatch.setattr(m5_bootstrap, "PreparedMistral5MTP", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(m5_bootstrap, "decoder_weights_support_fused_w2_mxfp8", lambda *a, **kw: False)
+    monkeypatch.setattr(m5_bootstrap, "decoder_gdp_gated_scratch_flags", lambda *a, **kw: (False, False))
+    monkeypatch.setattr(m5_bootstrap, "decoder_weights_have_tiered_moe", lambda *a, **kw: False)
+    monkeypatch.setattr(m5_bootstrap, "decoder_weights_have_mxfp8_inputs", lambda *a, **kw: False)
+    monkeypatch.setattr(m5_bootstrap, "decoder_needs_tiered_prefill_acc", lambda *a, **kw: False)
+    monkeypatch.setattr(m5_bootstrap.DecoderScratch, "allocate", classmethod(lambda cls, *a, **kw: SimpleNamespace()))
+
+    ctx_kwargs = dict(
+        workspaces=SimpleNamespace(main=None, moe=None),
+        completion=None,
+        frame=torch.zeros((1,), dtype=torch.int32, device=device),
+        sequence=torch.zeros((1,), dtype=torch.int64, device=device),
+        session=None,
+        runtime=None,
+        prefill_runtime=None,
+        vocabulary_runtime=None,
+        coordinator=None,
+        max_prefill_tokens=16,
+        decode_batch_capacities=decode_caps,
+        absorb_capacities=absorb_caps,
+        max_verify_tokens=max(b * w for b, w in shapes),
+        min_verify_tokens=min(b * w for b, w in shapes),
+        max_draft_tokens=max_width - 1,
+        stream_overlap=False,
+    )
+    if pass_explicit_max_spec_batch:
+        ctx_kwargs["max_conv_batch"] = max((b for b, _ in shapes), default=slots)
+
+    ctx = _SpeculativeContext(weights, pool, requests, inputs, **ctx_kwargs)
+    assert ctx.max_decode_batch == decode_caps[-1]
+    assert ctx.max_conv_batch == slots
+
+    ordered = sorted(shapes, key=lambda shape: shape[0] * shape[1], reverse=True)
+    # Confirm a w > 1 shape visits conv_state_for_batch before the largest (slots, 1) shape.
+    assert ordered[0][1] > 1
+    assert (slots, 1) in ordered
+
+    states = [ctx.conv_state_for_batch(batch=b_cap, max_width=width) for b_cap, width in ordered]
+    shared = states[0]
+    assert all(st is shared for st in states)
+    assert shared.max_seqs == slots
 
 
 # ---------------------------------------------------------------------------
@@ -495,10 +567,9 @@ def test_speculative_round_uses_state_slot_ids_for_is_fresh_rollback_and_overlap
     monkeypatch,
 ) -> None:
     """_PreparedSpeculativeRound passes state_slot_ids (not initial_state_indices) to rollback and overlaps snapshot."""
-    bootstrap = _import_mistral5_bootstrap(monkeypatch)
-    BatchInputs = bootstrap.BatchInputs
-    _Mistral5Batch = bootstrap._Mistral5Batch
-    _PreparedSpeculativeRound = bootstrap._PreparedSpeculativeRound
+    BatchInputs = m5_bootstrap.BatchInputs
+    _Mistral5Batch = m5_bootstrap._Mistral5Batch
+    _PreparedSpeculativeRound = m5_bootstrap._PreparedSpeculativeRound
     device = torch.device("cpu")
     b, w, dim, vocab, slots, blocks = 3, 2, 16, 32, 4, 4
     requests = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=slots)
@@ -928,7 +999,7 @@ def test_conv_rollback_tail_only_is_fresh_and_batch_limit_cuda(max_width: int, c
     """Verify real CUDA b12x.sequence.short_conv + tail_only=True rollback matches full snapshot and serial reference."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
-    from b12x.preparation import PreparationSession
+    from b12x.preparation import PreparationSession, PreparedCall
     from b12x.sequence import short_conv
 
     device = torch.device("cuda", 0)
@@ -1032,7 +1103,6 @@ def test_conv_rollback_tail_only_is_fresh_and_batch_limit_cuda(max_width: int, c
         max_speculative_tokens=max_spec,
         round_before_silu=False,
     )
-    from b12x.preparation import PreparationSession, PreparedCall
 
     plan = short_conv.plan(
         caps,
@@ -1074,27 +1144,27 @@ def test_conv_rollback_tail_only_is_fresh_and_batch_limit_cuda(max_width: int, c
             owners=(sc_buf, bd),
         )
 
-    sc_session = PreparationSession(device=device, autotune=False, compile_workers=0)
-    sc_session.prepare((plan.request(name="short_conv_verify", prepare_call=_prime_sc),))
-    (sp,) = plan.scratch_specs()
-    scratch = torch.empty(sp.shape, dtype=sp.dtype, device=device)
-    for layer in range(num_layers):
-        for conv_target in (conv_tail[layer], conv_full[layer]):
-            binding = short_conv.bind(
-                plan,
-                scratch=scratch,
-                x=raw_x[layer],
-                conv_weight=conv_w[layer],
-                query_start_loc=qsl,
-                state_slot_ids=state_slot_ids,
-                state_is_fresh=state_is_fresh,
-                num_accepted_tokens=prev_acc,
-                num_seqs=num_seqs,
-                num_tokens=num_tokens,
-                conv_state=conv_target,
-                out=out_buf,
-            )
-            short_conv.run(binding)
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as sc_session:
+        sc_session.prepare((plan.request(name="short_conv_verify", prepare_call=_prime_sc),))
+        (sp,) = plan.scratch_specs()
+        scratch = torch.empty(sp.shape, dtype=sp.dtype, device=device)
+        for layer in range(num_layers):
+            for conv_target in (conv_tail[layer], conv_full[layer]):
+                binding = short_conv.bind(
+                    plan,
+                    scratch=scratch,
+                    x=raw_x[layer],
+                    conv_weight=conv_w[layer],
+                    query_start_loc=qsl,
+                    state_slot_ids=state_slot_ids,
+                    state_is_fresh=state_is_fresh,
+                    num_accepted_tokens=prev_acc,
+                    num_seqs=num_seqs,
+                    num_tokens=num_tokens,
+                    conv_state=conv_target,
+                    out=out_buf,
+                )
+                short_conv.run(binding)
 
     st_tail.rollback_speculative_tail(
         state_slot_ids,

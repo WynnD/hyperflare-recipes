@@ -1747,8 +1747,11 @@ class _SpeculativeContext:
             context=None if self.mtp_local_window is not None else context,
         )
         self.max_decode_batch = max_decode_batch
+        self.max_conv_batch = max(
+            max_decode_batch,
+            int(requests.capacity) if max_conv_batch is None else int(max_conv_batch),
+        )
         self.shared_conv_state: ConvSpeculativeState | None = None
-        self.conv_states_by_batch: dict[int, ConvSpeculativeState] = {}
         self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
         cfg = weights.config
         record_slots = max(1, max_verify_tokens if max_record_slots is None else max_record_slots)
@@ -1813,18 +1816,20 @@ class _SpeculativeContext:
         return self.shared_gdp_records.view(batch, width)
 
     def conv_state_for_batch(self, batch: int, max_width: int) -> ConvSpeculativeState:
-        """Return the shared max-batch ``h0``-only conv snapshot state across all decode capacities."""
+        """Return the shared max-batch ``h0``-only conv snapshot state across all speculative rounds."""
         existing = getattr(self, "shared_conv_state", None)
         if existing is not None:
             if batch > existing.max_seqs:
                 raise ValueError(
                     f"requested batch={batch} exceeds shared ConvSpeculativeState capacity {existing.max_seqs}"
                 )
-            self.conv_states_by_batch[batch] = existing
             return existing
         cfg = self.weights.config
         conv_dim = cfg.gdp.conv_dim // self.weights.shard.world_size
-        capacity = max(int(getattr(self, "max_decode_batch", batch)), batch)
+        capacity = max(
+            int(getattr(self, "max_conv_batch", getattr(self, "max_decode_batch", batch))),
+            batch,
+        )
         state = ConvSpeculativeState(
             num_layers=cfg.num_gdp_blocks,
             max_seqs=capacity,
@@ -1837,7 +1842,6 @@ class _SpeculativeContext:
         )
         state.bind_conv_states(self._gdp_conv_views, index_dtype=torch.int64)
         self.shared_conv_state = state
-        self.conv_states_by_batch[batch] = state
         return state
 
 
@@ -3358,7 +3362,7 @@ def _prepare_rank_body(
             )
             max_verify_tokens = max((b * w for b, w in config.speculative_shapes), default=config.max_active)
             max_conv_batch = max(
-                max((b for b, _ in config.speculative_shapes), default=1),
+                max((b for b, _ in config.speculative_shapes), default=slots),
                 max((b for en, b, w, _ in config.mixed_shapes if en and w > 1), default=1),
             )
             spec_ctx = _SpeculativeContext(
@@ -4210,8 +4214,8 @@ def _prepare_rank_body(
         *zero_scratch_tensors,
     ]
     if spec_ctx is not None:
-        for conv_st in dict.fromkeys(spec_ctx.conv_states_by_batch.values()):
-            zero_tensors.append(conv_st.snapshot)
+        if spec_ctx.shared_conv_state is not None:
+            zero_tensors.append(spec_ctx.shared_conv_state.snapshot)
         zero_tensors.extend(spec_ctx.mtp.disposable_tensors())
 
     decoders = tuple(

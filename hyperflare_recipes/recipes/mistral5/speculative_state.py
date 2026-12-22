@@ -892,13 +892,11 @@ class ConvSpeculativeState:
         num_seqs: torch.Tensor,
         *,
         final_state_indices: torch.Tensor | None = None,
-        batch_limit: int | None = None,
     ) -> None:
         """Commit/roll back all GDP layers' conv_state from snapshot + verify_inputs in one launch."""
         self._require_bound()
         if self.verify_inputs is None:
             raise RuntimeError("commit_history requires allocate_verify_inputs=True")
-        limit = self._resolve_batch_limit(batch_limit)
         dst_slots = source_state_indices if final_state_indices is None else final_state_indices
         launch_triton(
             _commit_conv_history_32l_kernel,
@@ -918,7 +916,7 @@ class ConvSpeculativeState:
                 self.verify_inputs.stride(1),
                 self.verify_inputs.stride(2),
             ),
-            (self._commit_tiles, limit, self.num_layers),
+            (self._commit_tiles, self.max_seqs, self.num_layers),
             **self._commit_opts,
         )
 
