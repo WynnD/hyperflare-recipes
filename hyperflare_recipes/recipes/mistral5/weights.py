@@ -20,6 +20,7 @@ from hyperflare_recipes.components.steering import SteeringSidecarV2
 from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
     _aligned_range,
+    _mxfp4_source_reuse,
     prepare_experts_weights,
     quantize_bf16_linear_as_mxfp8,
     retained_storage_context,
@@ -1313,19 +1314,31 @@ class Mistral5WeightLoader(DirectWeightLoader):
             if is_sm103(self.device):
                 raise ValueError("SM103 FP4 experts do not support load-time scale compression")
         # b12x W4A8 preparation repacks logical FP4 weights and UE8M0 scales in place only when
-        # the logical (N, K) matrix is 256x128 tile-aligned (and scales are not CSF-compressed);
-        # unaligned or CSF-compressed buffers allocate fresh storage via ``allocate`` and discard
-        # the inputs, so stage those transiently.
-        w1_has_tail = prepare_b12x and (local % 256 != 0 or latent % 128 != 0)
-        w2_has_tail = prepare_b12x and (latent % 256 != 0 or local % 128 != 0)
-        w1_alloc = torch.empty if (temporary or w1_has_tail) else persistent_empty
-        s1_alloc = torch.empty if (temporary or w1_has_tail or use_csf) else persistent_empty
-        w2_alloc = torch.empty if (temporary or w2_has_tail) else persistent_empty
-        s2_alloc = torch.empty if (temporary or w2_has_tail or use_csf) else persistent_empty
-        w1 = w1_alloc((count, local, latent // 2), dtype=torch.uint8, device=self.device)
-        s1 = s1_alloc((count, local, latent // 32), dtype=torch.uint8, device=self.device)
-        w2 = w2_alloc((count, latent, local // 2), dtype=torch.uint8, device=self.device)
-        s2 = s2_alloc((count, latent, local // 32), dtype=torch.uint8, device=self.device)
+        # their logical dimensions match b12x's packed W4A8 shapes (and scales are not
+        # CSF-compressed); unaligned or CSF-compressed matrices allocate fresh storage via
+        # ``allocate`` and discard the inputs, so stage those transiently.
+        reuse_w1, reuse_s1 = (
+            _mxfp4_source_reuse(local, latent, activation_mode="a8", packing=None, n64_repack=False)
+            if prepare_b12x
+            else (True, True)
+        )
+        reuse_w2, reuse_s2 = (
+            _mxfp4_source_reuse(latent, local, activation_mode="a8", packing=None, n64_repack=False)
+            if prepare_b12x
+            else (True, True)
+        )
+        w1 = (torch.empty if (temporary or not reuse_w1) else persistent_empty)(
+            (count, local, latent // 2), dtype=torch.uint8, device=self.device
+        )
+        s1 = (torch.empty if (temporary or use_csf or not reuse_s1) else persistent_empty)(
+            (count, local, latent // 32), dtype=torch.uint8, device=self.device
+        )
+        w2 = (torch.empty if (temporary or not reuse_w2) else persistent_empty)(
+            (count, latent, local // 2), dtype=torch.uint8, device=self.device
+        )
+        s2 = (torch.empty if (temporary or use_csf or not reuse_s2) else persistent_empty)(
+            (count, latent, local // 32), dtype=torch.uint8, device=self.device
+        )
 
         flush_stride = 64
         for idx, expert in enumerate(ids):
