@@ -77,7 +77,7 @@ def _clamped_relu2_mxfp8_kernel(
     WIDTH: tl.constexpr,
     K_TILES: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
-    WRITE_SCALE_ROWS: tl.constexpr = False,
+    WRITE_SCALE_ROWS: tl.constexpr = True,
     ENABLE_PDL: tl.constexpr = False,
 ):
     """Fused clamped squared-ReLU + block-32 MXFP8 quantization (bit-exact to b12x)."""

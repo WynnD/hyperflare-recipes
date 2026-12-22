@@ -1364,7 +1364,7 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
             off = (r // 128) * (k_tiles * 512) + (g // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (g % 4)
             assert int(fused_mma[off].item()) == 127
 
-    # Default WRITE_SCALE_ROWS=False skips scale_rows writes while preserving values and scale_mma.
+    # WRITE_SCALE_ROWS=False skips scale_rows writes while preserving values and scale_mma.
     no_rows_mx = allocate_mxfp8_activation(tokens, width, device)
     no_rows_mx.scale_rows.fill_(0xA5)
     no_rows_mx.scale_mma.zero_()
@@ -1380,6 +1380,7 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
         WIDTH=width,
         K_TILES=k_tiles,
         BLOCK_COLS=block_cols,
+        WRITE_SCALE_ROWS=False,
         num_warps=4,
     )
     torch.cuda.synchronize()

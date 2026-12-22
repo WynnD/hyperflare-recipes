@@ -17,13 +17,15 @@ from .pdl_compile import supports_triton_pdl
 
 def _select_head_block_and_warps(rows: int, heads: int, dim: int) -> tuple[int, int]:
     """Select power-of-two head tile size and warp count to balance occupancy and lane utilization."""
+    if heads <= 0:
+        return 1, 1
     if rows <= 32 and dim == 64:
         head_block = 2 if (heads >= 2 and heads % 2 == 0) else 1
         return head_block, (2 if head_block == 2 else 1)
     if dim == 64:
-        head_block = min(8, heads & -heads)
-        num_warps = 1 if head_block == 1 else (2 if head_block == 2 else 4)
-        return head_block, num_warps
+        divisor = heads & -heads
+        if divisor >= 4:
+            return min(8, divisor), 4
     return min(8, triton.next_power_of_2(heads)), 4
 
 
@@ -118,9 +120,11 @@ def _gated_rms_norm_mxfp8(Hidden, Gate, Weight, Output, Live, gate_row_stride, V
     e8m0 = tl.where(amax == 0.0, 127, tl.minimum(exponent + round_up.to(tl.int32), 254))
     inv_bits = tl.where(e8m0 == 254, 0x00400000, (254 - e8m0) << 23)
     inv_scale = tl.where(amax == 0.0, 0.0, inv_bits.to(tl.float32, bitcast=True))
-    quantized = tl.maximum(tl.minimum(x * inv_scale[:, None], 448.0), -448.0).to(
-        tl.float8e4nv, fp_downcast_rounding="rtne"
-    )
+    quantized = tl.maximum(
+        tl.minimum(x * inv_scale[:, None], 448.0, tl.PropagateNan.ALL),
+        -448.0,
+        tl.PropagateNan.ALL,
+    ).to(tl.float8e4nv, fp_downcast_rounding="rtne")
     tl.store(Values + offset, tl.reshape(quantized, (HEAD_BLOCK, DIM)), mask=mask)
     byte = e8m0.to(tl.uint8)
     tl.store(ScaleMma + _scale_offset(row, group, groups), byte, group < groups)

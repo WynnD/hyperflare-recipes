@@ -58,7 +58,7 @@ def test_canonical_ieee_mxfp8_exponent_handles_zero_and_exact_power_of_two_bound
 @pytest.mark.parametrize("heads", [3, 5, 6, 10, 12, 20, 24, 40])
 @pytest.mark.parametrize("rows", [1, 8, 32, 256])
 def test_gated_norm_head_block_selection_for_dim64(monkeypatch, heads: int, rows: int) -> None:
-    """PreparedGatedRMSNorm chooses zero-masking HEAD_BLOCK and warp counts for dim=64."""
+    """PreparedGatedRMSNorm chooses occupancy-balanced HEAD_BLOCK and warp counts for dim=64 without CTA inflation."""
     monkeypatch.setattr(gated_norm, "warmup_triton", lambda *args, **kwargs: object())
     monkeypatch.setattr(gated_norm, "supports_triton_pdl", lambda _device: False)
 
@@ -72,17 +72,24 @@ def test_gated_norm_head_block_selection_for_dim64(monkeypatch, heads: int, rows
         hidden, gate, weight, output, live, eps=1e-5, activation="silu", norm_before_gate=False
     )
 
-    assert heads % norm.head_block == 0
-    assert norm.grid == (rows, heads // norm.head_block, 1)
     if rows <= 32:
         expected_block = 2 if heads % 2 == 0 else 1
         expected_warps = 2 if expected_block == 2 else 1
     else:
-        expected_block = min(8, heads & -heads)
-        expected_warps = 1 if expected_block == 1 else (2 if expected_block == 2 else 4)
+        divisor = heads & -heads
+        expected_block = min(8, divisor) if divisor >= 4 else min(8, 1 << (heads - 1).bit_length())
+        expected_warps = 4
+    expected_head_tiles = (heads + expected_block - 1) // expected_block
+    assert norm.grid == (rows, expected_head_tiles, 1)
     assert norm.head_block == expected_block
     assert norm.options["HEAD_BLOCK"] == expected_block
     assert norm.options["num_warps"] == expected_warps
+
+
+def test_gated_norm_head_block_selection_guards_zero_heads() -> None:
+    """_select_head_block_and_warps returns a positive tile size when heads <= 0."""
+    assert gated_norm._select_head_block_and_warps(256, 0, 64) == (1, 1)
+    assert gated_norm._select_head_block_and_warps(1, 0, 64) == (1, 1)
 
 
 def test_gated_norm_preserves_dim128_head_block_and_warps(monkeypatch) -> None:
