@@ -42,43 +42,55 @@ MMFLASH_9B_PROFILE = dict(
     dflash_config=dict(mask_token_id=248070, target_layer_ids=[1, 8, 15, 22, 29]),
 )
 
-MMFLASH_4B_REPOSITORY = "FSCCS/Qwen3.5-4B-MMFlash"
-MMFLASH_4B_REVISION = "9998e9e6b796048adf7ace9c614f474ed3f69dbb"
-MMFLASH_4B_PROFILE = dict(
-    hidden_size=2560,
-    intermediate_size=9728,
-    num_hidden_layers=5,
-    num_attention_heads=32,
-    num_key_value_heads=8,
-    head_dim=128,
-    vocab_size=248320,
-    draft_vocab_size=248320,
-    max_position_embeddings=262144,
-    num_target_layers=32,
-    rms_norm_eps=1e-6,
-    block_size=16,
-    use_sliding_window=False,
-    sliding_window=None,
-    rope_parameters=dict(rope_type="default", rope_theta=10000000),
-    dflash_config=dict(mask_token_id=248070, target_layer_ids=[1, 8, 15, 22, 29]),
-)
+_GEOMETRY_27B = (5120, 64, 4, 256, 16, 48)
+_GEOMETRY_9B = (4096, 32, 4, 256, 16, 32)
+_DRAFT_BYTES_9B = 2_181_138_944
 
 _PINNED_SOURCES = {
-    (5120, 64, 4, 256, 16, 48): (REPOSITORY, REVISION),
-    (4096, 32, 4, 256, 16, 32): (MMFLASH_9B_REPOSITORY, MMFLASH_9B_REVISION),
-    (2560, 32, 4, 256, 16, 32): (MMFLASH_4B_REPOSITORY, MMFLASH_4B_REVISION),
+    _GEOMETRY_27B: (REPOSITORY, REVISION),
+    _GEOMETRY_9B: (MMFLASH_9B_REPOSITORY, MMFLASH_9B_REVISION),
+}
+
+_PINNED_DFLASH_PROFILES = {
+    _GEOMETRY_9B: MMFLASH_9B_PROFILE,
 }
 
 
-def draft_source(geometry: tuple[int, int, int, int, int, int] | None) -> tuple[str, str]:
+def _target_geometry(target) -> tuple[int, int, int, int, int, int]:
+    return (
+        target.hidden,
+        len(target.layers),
+        target.text["num_key_value_heads"],
+        target.text["head_dim"],
+        target.gdn_key_heads,
+        target.gdn_value_heads,
+    )
+
+
+def draft_source(
+    geometry: tuple[int, int, int, int, int, int] | None,
+    *,
+    draft_bytes: int | None = None,
+) -> tuple[str, str]:
     """Return the pinned Hugging Face (repository, revision) for a Qwen dense text geometry."""
-    if geometry in _PINNED_SOURCES:
-        return _PINNED_SOURCES[geometry]
+    if geometry is not None:
+        if geometry in _PINNED_SOURCES:
+            return _PINNED_SOURCES[geometry]
+        raise ValueError(f"no pinned draft checkpoint for Qwen dense geometry {geometry}")
+    if draft_bytes == _DRAFT_BYTES_9B:
+        return MMFLASH_9B_REPOSITORY, MMFLASH_9B_REVISION
     return REPOSITORY, REVISION
 
 
 def from_dict(text: dict, target, *, expected: dict | None = None):
     if text.get("architectures") == ["DFlashDraftModel"]:
+        if expected is None:
+            geometry = _target_geometry(target)
+            if geometry not in _PINNED_DFLASH_PROFILES:
+                raise ValueError(
+                    f"DFlashDraftModel has no pinned Qwen dense profile for target geometry {geometry}"
+                )
+            expected = _PINNED_DFLASH_PROFILES[geometry]
         return DFlashConfig.from_dict(
             text,
             target_hidden=target.hidden,

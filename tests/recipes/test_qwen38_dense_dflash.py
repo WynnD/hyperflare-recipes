@@ -253,7 +253,7 @@ def test_qad_precision_options_reach_preparation_plan(online, head):
     config = PreparationConfig(draft_snapshot=Path("draft"), parameters=cfg_params)
     assert config.online_mxfp8 == online and config.draft_head_quantization == head
     if head:
-        with pytest.raises(ValueError, match="requires DFlash2"):
+        with pytest.raises(ValueError, match="requires DFlash or DFlash2"):
             PreparationConfig(parameters=replace(cfg_params, speculation=None))
 
 
@@ -439,18 +439,14 @@ def _qwen35_target(hidden: int):
     return ModelConfig(text, {})
 
 
-@pytest.mark.parametrize("alias,hidden,raw_cfg,expected_row_bytes", [
-    ("qwen3.5-9b", 4096, MMFLASH_9B_CONFIG, 60_825_856),
-    ("qwen3.5-4b", 2560, MMFLASH_4B_CONFIG, 60_822_784),
-])
-def test_mmflash_dflash_config_and_paged_pool_geometry(alias, hidden, raw_cfg, expected_row_bytes):
+def test_mmflash_dflash_config_and_paged_pool_geometry():
     from hyperflare_recipes.components.dflash import DFlashConfig
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.recipes.qwen38_dense import draft_config
     from hyperflare_recipes.recipes.qwen38_dense.pool import ContinuationPool, continuation_layout, page_bytes
 
-    target_cfg = _qwen35_target(hidden)
-    draft = draft_config.from_dict(copy.deepcopy(raw_cfg), target_cfg)
+    target_cfg = _qwen35_target(4096)
+    draft = draft_config.from_dict(copy.deepcopy(MMFLASH_9B_CONFIG), target_cfg)
     assert isinstance(draft, DFlashConfig)
     assert draft.is_full_attention is True
     assert draft.is_causal is False
@@ -461,9 +457,9 @@ def test_mmflash_dflash_config_and_paged_pool_geometry(alias, hidden, raw_cfg, e
     draft.validate_shard(TensorParallelShard(0, 1))
 
     full_cfg = replace(target_cfg, draft=draft)
-    model = resolve(alias)
+    model = resolve("qwen3.5-9b")
     pool = ContinuationPool.for_model(full_cfg, 3, 2, "meta", mtp=True, verification_width=16)
-    assert continuation_layout(full_cfg, mtp=True, verification_width=16).row_bytes == expected_row_bytes
+    assert continuation_layout(full_cfg, mtp=True, verification_width=16).row_bytes == 60_825_856
     planned = model.recipe.costs(1, model.recipe.speculation, model.checkpoint)
     assert pool.layout.row_bytes == planned.state_row_bytes
     assert page_bytes(full_cfg, mtp=True) == planned.page_bytes == 3_407_872
@@ -480,12 +476,18 @@ def test_mmflash_dflash_config_and_paged_pool_geometry(alias, hidden, raw_cfg, e
 
 @pytest.mark.parametrize("mutate,match", [
     (lambda d: d.__setitem__("block_size", 17), "block_size"),
-    (lambda d: d.__setitem__("sliding_window", 2048), "full-attention draft must not set sliding_window"),
+    (lambda d: d.__setitem__("block_size", 8), "block_size"),
+    (lambda d: d.__setitem__("num_hidden_layers", 4), "num_hidden_layers"),
+    (lambda d: d.__setitem__("intermediate_size", 8192), "intermediate_size"),
+    (lambda d: d.__setitem__("num_key_value_heads", 4), "num_key_value_heads"),
+    (lambda d: d.__setitem__("head_dim", 256), "head_dim"),
+    (lambda d: d.__setitem__("use_sliding_window", True), "use_sliding_window"),
+    (lambda d: d.__setitem__("sliding_window", 2048), "sliding_window"),
     (lambda d: d.__setitem__("layer_types", ["sliding_attention"] * 5), "full_attention"),
-    (lambda d: d.__setitem__("draft_vocab_size", 248000), "does not match the target"),
-    (lambda d: d.__setitem__("num_target_layers", 64), "does not match the target"),
-    (lambda d: d["dflash_config"].__setitem__("target_layer_ids", [1, 8, 15, 22, 32]), "distinct ordered"),
-    (lambda d: d["dflash_config"].__setitem__("mask_token_id", -1), "mask token"),
+    (lambda d: d.__setitem__("draft_vocab_size", 248000), "draft_vocab_size"),
+    (lambda d: d.__setitem__("num_target_layers", 64), "num_target_layers"),
+    (lambda d: d["dflash_config"].__setitem__("target_layer_ids", [1, 8, 15, 22, 30]), "dflash_config"),
+    (lambda d: d["dflash_config"].__setitem__("mask_token_id", 0), "dflash_config"),
     (lambda d: d.__setitem__("output_multiplier", 0.5), "output transform"),
     (lambda d: d.__setitem__("final_logit_softcapping", 30.0), "output transform"),
 ])
@@ -496,6 +498,47 @@ def test_mmflash_dflash_config_rejects_invalid_geometry(mutate, match):
     mutate(raw)
     with pytest.raises(ValueError, match=match):
         draft_config.from_dict(raw, _qwen35_target(4096))
+
+
+def test_mmflash_dflash_config_rejects_unpinned_target_and_sliding_window(target):
+    from hyperflare_recipes.components.dflash import DFlashConfig
+    from hyperflare_recipes.recipes.qwen38_dense import draft_config
+
+    # draft_config.from_dict enforces pinned MMFlash profiles by target geometry fail-closed.
+    with pytest.raises(ValueError, match="no pinned Qwen dense profile"):
+        draft_config.from_dict(copy.deepcopy(MMFLASH_9B_CONFIG), target)
+    with pytest.raises(ValueError, match="no pinned Qwen dense profile"):
+        draft_config.from_dict(copy.deepcopy(MMFLASH_4B_CONFIG), _qwen35_target(2560))
+
+    # DFlashConfig itself rejects sliding-window drafts fail-closed even without a pinned profile.
+    sliding = copy.deepcopy(MMFLASH_9B_CONFIG)
+    sliding.update(use_sliding_window=True, sliding_window=2048, layer_types=["sliding_attention"] * 5)
+    with pytest.raises(ValueError, match="sliding-window draft is not supported"):
+        DFlashConfig.from_dict(sliding, target_hidden=4096, target_vocabulary=248320, target_layers=32)
+
+
+def test_mmflash_draft_source_dispatches_geometry_and_draft_bytes():
+    from hyperflare_recipes.recipes.qwen38_dense import draft_config
+    from hyperflare_recipes.recipes.qwen38_dense.recipe import (
+        CANONICAL_27B_GEOMETRY,
+        CANONICAL_4B_GEOMETRY,
+        CANONICAL_9B_GEOMETRY,
+        _DRAFT_BYTES_27B,
+        _DRAFT_BYTES_9B,
+    )
+
+    assert draft_config.draft_source(CANONICAL_27B_GEOMETRY) == (draft_config.REPOSITORY, draft_config.REVISION)
+    assert draft_config.draft_source(CANONICAL_9B_GEOMETRY) == (
+        draft_config.MMFLASH_9B_REPOSITORY, draft_config.MMFLASH_9B_REVISION,
+    )
+    assert draft_config.draft_source(None, draft_bytes=_DRAFT_BYTES_9B) == (
+        draft_config.MMFLASH_9B_REPOSITORY, draft_config.MMFLASH_9B_REVISION,
+    )
+    assert draft_config.draft_source(None, draft_bytes=_DRAFT_BYTES_27B) == (
+        draft_config.REPOSITORY, draft_config.REVISION,
+    )
+    with pytest.raises(ValueError, match="no pinned draft checkpoint"):
+        draft_config.draft_source(CANONICAL_4B_GEOMETRY)
 
 
 def test_mmflash_validate_metadata_and_weight_containers():
@@ -579,10 +622,18 @@ def test_mmflash_speculative_preparation_sizes_dflash_and_gdn_records(width):
     assert owner.forwards.draft.func is PreparedDFlashDraft
     assert owner.forwards.context.func is PreparedDFlashContext
     assert context_factory(weights, compact_prefill=True).func is PreparedDFlashContext
-    assert context_factory(weights, compact_prefill=True).keywords["compact_prefill"] is False
     assert owner.block_size == owner.draft_scratch.block_size == width
     assert owner.records.delta.shape == (24, 2, 32, width, 128)
     assert owner.records.keys.shape == (24, 2, 16, width, 128)
+
+    # Serialization omits preparation-only registries and closures.
+    from ignition.preparation.forward_metadata import dumps, loads
+
+    owner.owners.append(object())
+    restored = loads(dumps(SimpleNamespace(owner=owner)))
+    assert restored.owner.owners == []
+    assert restored.owner.forwards is None
+    assert restored.owner.block_size == width
 
 
 def test_mmflash_stage_paged_tail_and_multimodal_context_slots():
@@ -590,14 +641,14 @@ def test_mmflash_stage_paged_tail_and_multimodal_context_slots():
     from hyperflare_recipes.components.dflash import PreparedDFlashContext, stage_paged_tail
     from hyperflare_recipes.components.dflash2 import _rotary
 
-    # Verify stage_paged_tail across page-start, page-straddling, page-aligned, and inactive rows.
+    # Verify stage_paged_tail across page-start, page-straddling, page-aligned, negative-start, and inactive rows.
     page_tokens, kv_heads, head_dim = 4, 2, 4
     history = torch.arange(3 * page_tokens * kv_heads * head_dim, dtype=torch.bfloat16).view(
         3, page_tokens, kv_heads, head_dim
     ).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
     values = (torch.arange(12 * kv_heads * head_dim, dtype=torch.bfloat16).view(12, kv_heads, head_dim) + 100.0)
     metadata = SimpleNamespace(
-        starts=torch.tensor([0, 3, 4, 2], dtype=torch.int64),
+        starts=torch.tensor([0, 3, 4, -1], dtype=torch.int64),
         lengths=torch.tensor([3, 3, 3, 0], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 3, 6, 9, 12], dtype=torch.int32),
         page_table=torch.tensor([[0, 1], [1, 2], [0, 2], [2, 1]], dtype=torch.int32),
@@ -615,14 +666,12 @@ def test_mmflash_stage_paged_tail_and_multimodal_context_slots():
     assert torch.all(tail[3, 2:] == 0)
     # Row 2 (start=4): prefix=0, slots 0..2 from values[6..8].
     assert torch.equal(tail[4, :3], values[6:9].to(torch.float8_e4m3fn))
-    # Row 3 (inactive length=0): all zero.
+    # Row 3 (inactive length=0 with negative sentinel start): all zero without OOB indexing.
     assert torch.all(tail[6:] == 0)
 
     # Verify PreparedDFlashContext full-attention paged slot computation and 3-axis M-RoPE rotation.
     written = []
     ctx = object.__new__(PreparedDFlashContext)
-    ctx.window = None
-    ctx.compact = False
     ctx.page_tokens = 4
     ctx.kv_heads, ctx.key_dim, ctx.value_dim = 1, 8, 8
     ctx.project = ctx.gather = ctx.norm = ctx.project_kv = lambda x: x
@@ -647,6 +696,7 @@ def test_mmflash_stage_paged_tail_and_multimodal_context_slots():
 
 
 def test_mmflash_draft_checkpoint_cli_and_local_bypass(tmp_path, monkeypatch):
+    import json
     from ignition import planning
     from ignition.cli import parse_args, preparation
     from ignition.cli.config import Configuration
@@ -655,7 +705,7 @@ def test_mmflash_draft_checkpoint_cli_and_local_bypass(tmp_path, monkeypatch):
 
     draft_dir = tmp_path / "local-mmflash"
     draft_dir.mkdir()
-    (draft_dir / "config.json").write_text("{}")
+    (draft_dir / "config.json").write_text(json.dumps(MMFLASH_9B_CONFIG))
     (draft_dir / "model.safetensors").write_bytes(b"")
 
     cfg_path = tmp_path / "flare.toml"
@@ -679,6 +729,32 @@ def test_mmflash_draft_checkpoint_cli_and_local_bypass(tmp_path, monkeypatch):
     with pytest.raises(UsageError, match="config.json and model.safetensors"):
         preparation.resolve_parameters(model, bad_args, configuration)
 
+    # Mismatched draft architecture or geometry fails closed during validation.
+    dflash2_dir = tmp_path / "local-dflash2"
+    dflash2_dir.mkdir()
+    (dflash2_dir / "config.json").write_text(json.dumps(DRAFT_CONFIG))
+    (dflash2_dir / "model.safetensors").write_bytes(b"")
+    wrong_arch_args = parse_args(["export", "qwen3.5-9b", "--draft-checkpoint", str(dflash2_dir)], recipes=recipes())
+    with pytest.raises(UsageError, match="expected architectures"):
+        preparation.resolve_parameters(model, wrong_arch_args, configuration)
+
+    wrong_geom_dir = tmp_path / "local-mmflash-bad-layers"
+    wrong_geom_dir.mkdir()
+    (wrong_geom_dir / "config.json").write_text(json.dumps({**MMFLASH_9B_CONFIG, "num_hidden_layers": 3}))
+    (wrong_geom_dir / "model.safetensors").write_bytes(b"")
+    wrong_geom_args = parse_args(["export", "qwen3.5-9b", "--draft-checkpoint", str(wrong_geom_dir)], recipes=recipes())
+    with pytest.raises(UsageError, match="disagrees with the budgeted 9B MMFlash profile"):
+        preparation.resolve_parameters(model, wrong_geom_args, configuration)
+
+    # 27B rejects --speculative-method dflash and rejects a DFlashDraftModel --draft-checkpoint.
+    model_27b = resolve("qwen3.8-27b")
+    with pytest.raises(SystemExit) as method_err:
+        parse_args(["export", "qwen3.8-27b", "--speculative-method", "dflash"], recipes=recipes())
+    assert method_err.value.code == 2
+    wrong_27b_args = parse_args(["export", "qwen3.8-27b", "--draft-checkpoint", str(draft_dir)], recipes=recipes())
+    with pytest.raises(UsageError, match="expected architectures"):
+        preparation.resolve_parameters(model_27b, wrong_27b_args, configuration)
+
     # prepare() uses local --draft-checkpoint without calling snapshot_download.
     captured = []
     monkeypatch.setattr(
@@ -691,3 +767,26 @@ def test_mmflash_draft_checkpoint_cli_and_local_bypass(tmp_path, monkeypatch):
     )
     assert model.recipe.prepare(tmp_path, plan, compile_forwards=False, kernel_cache=None, progress=None) == "prepared"
     assert captured[0].draft_snapshot == draft_dir.resolve()
+
+
+def test_dflash_templates_share_zero_filled_tail_buffers():
+    from hyperflare_recipes.components.dflash import DFlashScratch, _dflash_templates
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38_dense import draft_config
+
+    draft = draft_config.from_dict(copy.deepcopy(MMFLASH_9B_CONFIG), _qwen35_target(4096))
+    shard = TensorParallelShard(0, 1)
+    examples = {}
+    large = _dflash_templates(
+        draft, shard, DFlashScratch.allocate(draft, shard, 32, block_size=16), "cpu", page_tokens=128, examples=examples
+    )
+    small = _dflash_templates(
+        draft, shard, DFlashScratch.allocate(draft, shard, 16, block_size=16), "cpu", page_tokens=128, examples=examples
+    )
+    assert large.tail_key.dtype == large.tail_value.dtype == torch.float8_e4m3fn
+    assert large.tail_key.shape == (4, 128, 8, 128)
+    assert small.tail_key.shape == (2, 128, 8, 128)
+    assert small.tail_key.untyped_storage().data_ptr() == large.tail_key.untyped_storage().data_ptr()
+    assert small.tail_value.untyped_storage().data_ptr() == large.tail_value.untyped_storage().data_ptr()
+    assert torch.all(large.tail_key.view(torch.uint8) == 0)
+    assert torch.all(large.tail_value.view(torch.uint8) == 0)
