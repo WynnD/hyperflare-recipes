@@ -712,6 +712,7 @@ def test_ple_validate_geometry_bf16_norm_opt_in_and_template_fallback():
 def test_dense_nvfp4_disables_concurrent_attention_and_gdn_parallel_projections(monkeypatch):
     from b12x.gemm.blockscaled import MXFP8LinearWeight, NVFP4LinearWeight
     from hyperflare_recipes.components import gated_delta
+    import hyperflare_recipes.components.linear as linear_mod
     from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection
     from ignition.preparation.scratch import ScratchArena
     from hyperflare_recipes.recipes.qwen38 import attention as qsa_attn
@@ -784,7 +785,7 @@ def test_dense_nvfp4_disables_concurrent_attention_and_gdn_parallel_projections(
 
         with monkeypatch.context() as mp:
             mp.setattr(
-                qsa_attn,
+                linear_mod,
                 "QuantizedProjection",
                 lambda inputs, w, output, **kw: _StubQuantizedProjection(w, output),
             )
@@ -884,7 +885,7 @@ def test_dense_nvfp4_disables_concurrent_attention_and_gdn_parallel_projections(
 
         with monkeypatch.context() as mp:
             mp.setattr(
-                gated_delta,
+                linear_mod,
                 "QuantizedProjection",
                 lambda inputs, w, output, **kw: _StubQuantizedProjection(w, output),
             )

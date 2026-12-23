@@ -32,6 +32,7 @@ from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.preparation.tuning import with_autotune_effort
 
 from hyperflare_recipes.components import sm103
+from hyperflare_recipes.components.exl3 import release_exl3_session_state
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
@@ -740,12 +741,7 @@ def _collective_runtimes(
 
 def _rebuild_weights(weights, mtp_weights, draft_weights, draft_head):
     # A draft head shared with the target must have only one set of declared views.
-    return declare_weights({
-        'weights': weights,
-        'mtp': mtp_weights,
-        'draft': draft_weights,
-        'draft_head': None if draft_head is weights.lm_head else draft_head,
-    }, components={
+    components = {
         'tree.model.language_model.embed_tokens': 'embedding',
         'tree.model.language_model.hyper_connection_mixer': 'hyper-connection',
         'tree.lm_head': 'head',
@@ -755,7 +751,16 @@ def _rebuild_weights(weights, mtp_weights, draft_weights, draft_head):
         'mtp': 'mtp',
         'draft': 'draft',
         'draft_head': 'head',
-    }, layers=('layers', 'tree.model.language_model.layers'))
+    }
+    if getattr(weights, 'embed_tokens', None) is not None:
+        components.pop('tree.model.language_model.embed_tokens', None)
+        components['embed_tokens'] = 'embedding'
+    return declare_weights({
+        'weights': weights,
+        'mtp': mtp_weights,
+        'draft': draft_weights,
+        'draft_head': None if draft_head is weights.lm_head else draft_head,
+    }, components=components, layers=('layers', 'tree.model.language_model.layers'))
 
 
 @with_autotune_effort
@@ -841,8 +846,18 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         if has_mtp:
             from .mtp_weights import MTPWeights
 
+            embedding_weight = (
+                weights.embed_tokens
+                if weights.embed_tokens is not None
+                else weights.tree.model.language_model.embed_tokens.weight
+            )
+            if weights.embed_tokens is not None:
+                raise ValueError(
+                    "Qwen3.8 EXL3 checkpoints do not support MTP speculation yet; "
+                    "export with --no-mtp and serve without speculation"
+                )
             mtp_weights = MTPWeights.load(manifest, device,
-                embedding_weight=weights.tree.model.language_model.embed_tokens.weight,
+                embedding_weight=embedding_weight,
                 lm_head_weight=weights.target_lm_head, progress=progress, shard=shard,
                 shard_hyperconnections=config.shard_hyperconnections,
                 expert_quantization=config.mtp_expert_quantization)
@@ -1515,6 +1530,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         for graph in graphs.values():
             graph.reset()
         tiered.close()
+        release_exl3_session_state(session)
         session.close()
         if grammar_delivery is not None:
             grammar_delivery.close()

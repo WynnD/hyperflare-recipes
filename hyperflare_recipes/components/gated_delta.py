@@ -21,8 +21,10 @@ from b12x.sequence.gdn_prefill import gdn_prefill_out
 from b12x.sequence.short_conv import short_conv_out
 
 from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
-from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.exl3 import EXL3TrellisWeight
+from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
+from hyperflare_recipes.components.weights import GroupedLinearWeights
 from hyperflare_recipes.components.recurrent import (
     DeltaMetadata,
     DeltaState,
@@ -35,6 +37,8 @@ from hyperflare_recipes.components import sm103
 from hyperflare_recipes.components.gdn_prefill_sm103 import PreparedGdnPrefill, PrefillBuffers
 
 from .gdn_recovery import GDNRecords, PreparedRecoveredRecurrence
+
+_ORIGINAL_PREPARE_PROJECTION = prepare_projection
 
 _FUSED_OWNERS = weakref.WeakValueDictionary()
 _FUSED_HANDLES = itertools.count()
@@ -452,6 +456,23 @@ class PreparedGDN:
                 return TensorFP8Projection(inputs, weight, output, staging=projection_staging, **options)
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(inputs, weight, output, **options)
+            if isinstance(weight, (EXL3TrellisWeight, GroupedLinearWeights)):
+                from hyperflare_recipes.components import linear as linear_module
+
+                prepare = (
+                    prepare_projection
+                    if prepare_projection is not _ORIGINAL_PREPARE_PROJECTION
+                    else linear_module.prepare_projection
+                )
+                return prepare(
+                    inputs,
+                    weight,
+                    output,
+                    session=session,
+                    name=f"{name}.{key}",
+                    workspace=projection_workspace,
+                    activation_mode=dense_activation_mode,
+                )
             encoded = (
                 self.output_encoding if key == "out_proj"
                 else (input_encoded if key in self._input_encoded_keys else None)

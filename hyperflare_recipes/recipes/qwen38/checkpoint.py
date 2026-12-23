@@ -20,10 +20,18 @@ from ignition.preparation.checkpoint import (
     CheckpointError,
     IndexedCheckpoint,
     TensorMetadata,
+    _read_header,
     _inspect_indexed_checkpoint,
     _parse_json,
 )
 from ignition.preparation.quantization import expert_format, linear_format, quantized_layers
+
+from hyperflare_recipes.components.exl3 import (
+    EXL3_DENSE_BITS,
+    EXL3_EXPERT_BITS,
+    exl3_bits_from_trellis,
+    is_exl3_quantization,
+)
 
 from . import checkpoint_schema as qwen38
 from .geometry import QWEN38_GEOMETRY, QwenGeometry, geometry_for_config
@@ -37,6 +45,101 @@ def is_compressed_tensors_quantization(config: Mapping) -> bool:
     """Return True when config.json declares a compressed-tensors quantization scheme."""
     quant = config.get("quantization_config")
     return isinstance(quant, Mapping) and quant.get("quant_method") == "compressed-tensors"
+
+
+def is_exl3_checkpoint(config: Mapping) -> bool:
+    """Return True when config.json declares an EXL3 MUL1 quantization scheme."""
+    return is_exl3_quantization(config.get("quantization_config"))
+
+
+def _validate_exl3_config(config: Mapping, geometry: QwenGeometry) -> None:
+    quant = config.get("quantization_config")
+    if not isinstance(quant, Mapping):
+        raise CheckpointError("missing quantization_config")
+    codebook = quant.get("codebook", "mul1")
+    if not isinstance(codebook, str) or codebook.strip().lower() != "mul1":
+        raise CheckpointError(
+            f"quantization_config.codebook: Qwen3.8 EXL3 supports the mul1 codebook only, got {codebook!r}"
+        )
+    text = config.get("text_config")
+    if not isinstance(text, dict):
+        raise CheckpointError("missing text_config")
+    for field, value in geometry.text_geometry.items():
+        if field == "ple_embedding_dtype":
+            continue
+        if text.get(field) != value:
+            raise CheckpointError(f"text_config.{field}: expected {value!r}, got {text.get(field)!r}")
+    vision = config.get("vision_config")
+    if vision is not None:
+        if not isinstance(vision, dict):
+            raise CheckpointError("vision_config: expected mapping")
+        for field, value in geometry.vision_geometry.items():
+            if vision.get(field) != value:
+                raise CheckpointError(
+                    f"vision_config.{field}: expected {value!r}, got {vision.get(field)!r}"
+                )
+    serving_context(text, geometry)
+    expected_layers = [
+        "full_attention" if i % 4 == 3 else "linear_attention"
+        for i in range(geometry.num_hidden_layers)
+    ]
+    if text.get("layer_types") != expected_layers:
+        raise CheckpointError(
+            f"text_config.layer_types: expected {len(geometry.gdn_layers)} GDN and "
+            f"{len(geometry.qsa_layers)} interleaved sparse-attention layers"
+        )
+
+
+def _validate_exl3_tensors(
+    tensors: Mapping[str, TensorMetadata],
+    geometry: QwenGeometry = QWEN38_GEOMETRY,
+    *,
+    require_ngram: bool = False,
+) -> None:
+    """Validate the required EXL3 MUL1 tensor inventory and trellis invariants."""
+
+    def require(name: str, dtype: str | None = None, ndim: int | None = None) -> TensorMetadata:
+        tensor = tensors.get(name)
+        if tensor is None:
+            raise CheckpointError(f"missing required EXL3 tensor: {name}")
+        if dtype is not None and tensor.dtype != dtype:
+            raise CheckpointError(f"{name}: expected {dtype}, got {tensor.dtype}")
+        if ndim is not None and len(tensor.shape) != ndim:
+            raise CheckpointError(f"{name}: expected {ndim}D tensor, got shape {tensor.shape}")
+        return tensor
+
+    embed = f"{qwen38.TEXT_PREFIX}.embed_tokens"
+    require(f"{embed}.trellis", "I16", 2)
+    signs = require(f"{embed}.signs", "F16", 2)
+    if signs.shape[1] != 256:
+        raise CheckpointError(f"{embed}.signs: expected width 256, got {signs.shape}")
+    if tensors[f"{embed}.trellis"].shape[1] % signs.shape[0]:
+        raise CheckpointError(f"{embed}.trellis: row width is not divisible by {signs.shape[0]} groups")
+
+    head = require("lm_head.trellis", "I16", 3)
+    exl3_bits_from_trellis(head.shape, name="lm_head.trellis", allowed=EXL3_DENSE_BITS)
+    require("lm_head.suh", "F16", 1)
+    require("lm_head.svh", "F16", 1)
+    require("lm_head.mul1")
+
+    for layer in range(geometry.num_hidden_layers):
+        experts = f"{qwen38.TEXT_PREFIX}.layers.{layer}.mlp.experts"
+        for expert in range(geometry.num_experts):
+            for projection in ("gate_proj", "up_proj", "down_proj"):
+                name = f"{experts}.{expert}.{projection}.trellis"
+                trellis = require(name, "I16", 3)
+                exl3_bits_from_trellis(trellis.shape, name=name, allowed=EXL3_EXPERT_BITS)
+
+    if require_ngram:
+        ngram = f"{qwen38.PLE_PREFIX}.ngram_embedding"
+        head_bias = tensors.get(f"{ngram}.head_bias")
+        if head_bias is not None and head_bias.dtype != "F16":
+            raise CheckpointError(f"{ngram}.head_bias: expected F16, got {head_bias.dtype}")
+        for shard in range(geometry.ple_table_planes):
+            name = f"{ngram}.shard_{shard}.trellis"
+            trellis = require(name, "I16", 2)
+            if trellis.shape[1] != 41:
+                raise CheckpointError(f"{name}: expected row width 41 int16 words, got {trellis.shape}")
 
 
 def _compile_matcher(
@@ -465,6 +568,9 @@ def _validate_config_and_quantization(config: dict) -> tuple[QwenGeometry, dict[
         geometry = geometry_for_config(config)
     except ValueError as exc:
         raise CheckpointError(str(exc)) from exc
+    if is_exl3_checkpoint(config):
+        _validate_exl3_config(config, geometry)
+        return geometry, {"__exl3__": {"quant_algo": "EXL3", "codebook": "mul1"}}
     compressed = is_compressed_tensors_quantization(config)
     allow_flexible_quant = compressed or not geometry.strict_frontend_hashes
     allowed_ple_dtypes = (
@@ -655,13 +761,34 @@ def inspect_qwen38_checkpoint(snapshot: str | Path) -> CheckpointManifest:
 
     config = read_json("config.json")
     geometry, quantized = _validate_config_and_quantization(config)
-    strict_frontend = geometry.strict_frontend_hashes and not is_compressed_tensors_quantization(config)
+    exl3 = is_exl3_checkpoint(config)
+    strict_frontend = (
+        geometry.strict_frontend_hashes
+        and not is_compressed_tensors_quantization(config)
+        and not exl3
+    )
     metadata.update(_inspect_frontend_assets(snapshot, geometry, strict_frontend_hashes=strict_frontend))
     index = read_json("model.safetensors.index.json")
     generation = read_json("generation_config.json")
     indexed = _inspect_indexed_checkpoint(snapshot, index)
-    tensors, shards = indexed.tensors, indexed.shards
-    _validate_tensors(tensors, quantized, geometry)
+    if exl3:
+        tensors = dict(indexed.tensors)
+        shards = list(indexed.shards)
+        ngram_path = snapshot / "ngram_embedding.safetensors"
+        require_ngram = ngram_path.is_file()
+        if require_ngram:
+            ngram_shard, ngram_tensors = _read_header(ngram_path, "ngram_embedding.safetensors")
+            duplicate = tensors.keys() & ngram_tensors.keys()
+            if duplicate:
+                raise CheckpointError(f"duplicate tensor across shards: {min(duplicate)}")
+            tensors.update(ngram_tensors)
+            shards.append(ngram_shard)
+        tensors = MappingProxyType(tensors)
+        shards = tuple(shards)
+        _validate_exl3_tensors(tensors, geometry, require_ngram=require_ngram)
+    else:
+        tensors, shards = indexed.tensors, indexed.shards
+        _validate_tensors(tensors, quantized, geometry)
     header_digest = hashlib.sha256()
     for shard in shards:
         header_digest.update(shard.path.encode() + b"\0" + bytes.fromhex(shard.header_sha256))

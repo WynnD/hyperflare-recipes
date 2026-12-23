@@ -32,6 +32,7 @@ from ignition.parameters import (
     RecipeParameters,
     SpeculationParameters,
     VisionParameters,
+    explicit_flags_from_args,
     param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
@@ -47,6 +48,7 @@ from hyperflare_recipes.parameters import (
 )
 from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY
 from .draft_config import draft_spec
+from .exl3 import estimate_qwen38_exl3_bytes
 from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
 
 # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
@@ -121,6 +123,7 @@ class Qwen38Checkpoint(Checkpoint):
     bf16_mtp_experts: bool = False
     mxfp8_lm_head: bool = False
     fp8_ple: bool = False
+    is_exl3: bool = False
 
 
 @dataclass(frozen=True)
@@ -277,7 +280,63 @@ class Qwen38Parameters(RecipeParameters):
             return max(self.prefill_chunk, request_capacity(self.max_concurrency))
         return max(self.prefill_chunk, max(p for _, _, p in self.speculative_round_shapes))
 
+    def resolve(self, args, configuration, alias: str, context: ParameterContext) -> "Qwen38Parameters":
+        resolved = super().resolve(args, configuration, alias, context)
+        checkpoint = context.checkpoint
+        if isinstance(checkpoint, Qwen38Checkpoint) and checkpoint.is_exl3:
+            explicit = explicit_flags_from_args(args) if args is not None else frozenset()
+            if resolved.vision is not None:
+                if resolved.vision.image_concurrency is not None or "--image-concurrency" in explicit:
+                    raise UsageError(
+                        f"{alias}: Qwen3.8 EXL3 vision is not supported; "
+                        "omit --image-concurrency or pass --language-model-only"
+                    )
+                if not resolved.vision.language_model_only:
+                    resolved = replace(
+                        resolved,
+                        vision=replace(
+                            resolved.vision,
+                            language_model_only=True,
+                            image_concurrency=None,
+                        ),
+                    )
+            if checkpoint.draft_bytes == 0 and resolved.speculation is not None:
+                resolved = resolved.without_speculation()
+        return resolved
+
     def validate(self, context: ParameterContext) -> None:
+        checkpoint = context.checkpoint
+        is_exl3 = isinstance(checkpoint, Qwen38Checkpoint) and checkpoint.is_exl3
+        if is_exl3:
+            if context.world_size is not None and context.world_size > 1:
+                raise UsageError(
+                    "Qwen3.8 EXL3 checkpoints require TP=1 (world_size=1); "
+                    f"got --tensor-parallel {context.world_size}"
+                )
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--enable-offload is not supported for Qwen3.8 EXL3 checkpoints")
+            if self.online_mxfp8.enabled:
+                raise UsageError("--online-mxfp8 is not supported for Qwen3.8 EXL3 checkpoints")
+            if self.force_moe_decode_a16:
+                raise UsageError("--force-moe-decode-a16 is not supported for Qwen3.8 EXL3 checkpoints")
+            if self.force_dense_a16:
+                raise UsageError("--force-dense-a16 is not supported for Qwen3.8 EXL3 checkpoints")
+            if self.expert_scale_compression.encoding is not None:
+                raise UsageError(
+                    "--expert-scale-compression is not supported for Qwen3.8 EXL3 checkpoints"
+                )
+            if self.target_head_quantization is not None:
+                raise UsageError(
+                    "--target-head-quantization is not supported for Qwen3.8 EXL3 checkpoints"
+                )
+            if self.draft_quantization.draft_head_quantization is not None:
+                raise UsageError(
+                    "--draft-head-quantization is not supported for Qwen3.8 EXL3 checkpoints"
+                )
+            if self.mtp_expert_quantization is not None:
+                raise UsageError(
+                    "--mtp-expert-quantization is not supported for Qwen3.8 EXL3 checkpoints"
+                )
         super().validate(context)
         geometry = _geometry_for_context(context)
         if (context.checkpoint is not None and context.checkpoint.context is not None
@@ -421,6 +480,7 @@ class Qwen38Parameters(RecipeParameters):
             context.world_size
             and self.vision is not None
             and self.vision.effective_image_concurrency(self.max_concurrency) == 0
+            and not (isinstance(checkpoint, Qwen38Checkpoint) and checkpoint.is_exl3)
         ):
             vision_tower = (
                 _VISION_TOWER_BYTES_QWEN4_35B
@@ -431,8 +491,12 @@ class Qwen38Parameters(RecipeParameters):
         return weights_bytes
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
+        checkpoint = context.checkpoint
         if (
-            _geometry_for_context(context) is QWEN4_35B_GEOMETRY
+            (
+                _geometry_for_context(context) is QWEN4_35B_GEOMETRY
+                or (isinstance(checkpoint, Qwen38Checkpoint) and checkpoint.is_exl3)
+            )
             and context.world_size == 1
             and context.gpus
             and min(gpu.total_bytes for gpu in context.gpus) <= (36 << 30)
@@ -512,6 +576,7 @@ def inspect_replacement(metadata, replacement):
         qwen38_quantized_layers,
         serving_context,
     )
+    from hyperflare_recipes.components.exl3 import is_exl3_quantization
 
     raw = json.loads((metadata / "config.json").read_text())
     text = raw.get("text_config")
@@ -526,6 +591,22 @@ def inspect_replacement(metadata, replacement):
     values = dict(original)
     if context != geometry.max_position_embeddings:
         values["context"] = context
+    if is_exl3_quantization(raw.get("quantization_config")):
+        estimate = estimate_qwen38_exl3_bytes(
+            metadata, raw_config=raw, stream_embed=False, vision_on_cpu=True
+        )
+        values.update(
+            stored_bytes=estimate.total_stored_bytes,
+            device_bytes=estimate.backbone_bytes + estimate.embed_bytes,
+            draft_bytes=estimate.draft_bytes,
+            expansion_bytes=0,
+            scale_compressed_device_bytes=MappingProxyType({}),
+        )
+        return Qwen38Checkpoint(
+            **values,
+            rope_parameters=MappingProxyType(dict(text["rope_parameters"])),
+            is_exl3=True,
+        )
     # Host-RAM FP8 PLE tables inflate total checkpoint file size without consuming GPU VRAM,
     # and non-CSF NVFP4 checkpoints need no scale expansion buffer.
     has_qcfg = isinstance(raw.get("quantization_config"), dict)

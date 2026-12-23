@@ -13,11 +13,16 @@ from math import isfinite
 from typing import TYPE_CHECKING
 
 from ignition.preparation.checkpoint import CheckpointError
-from ignition.preparation.persistent import persistent_empty, persistent_zeros
+from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 
 from hyperflare_recipes.components.gated_delta import QKVZBA_ROW_ALIGNMENT
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range, retained_storage_context
+from hyperflare_recipes.components.weights import (
+    DirectWeightLoader,
+    GroupedLinearWeights,
+    _aligned_range,
+    retained_storage_context,
+)
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest, qwen38_quantized_layers
 from .checkpoint_schema import TEXT_PREFIX
 from .geometry import QWEN38_GEOMETRY, QwenGeometry
@@ -246,6 +251,468 @@ class QwenWeightLoader(DirectWeightLoader):
         raw = json.loads((self.manifest.metadata_path / "config.json").read_text())
         return qwen38_quantized_layers(raw, self.geometry)
 
+    @cached_property
+    def is_exl3(self) -> bool:
+        return "__exl3__" in (getattr(self, "quantization", None) or {})
+
+    def linear_format(self, prefix):
+        if self.is_exl3 and f"{prefix}.trellis" in self._sources:
+            return "exl3"
+        return super().linear_format(prefix)
+
+    def load_tensor(self, name: str, *, dtype=None, extent=None, temporary=False):
+        if not self.is_exl3:
+            return super().load_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
+        import torch
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        source = self._sources[name]
+        if extent is not None:
+            source = source[extent]
+        if source.dtype != torch.float16:
+            return super().load_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
+        target_dtype = torch.bfloat16 if dtype is None else dtype
+        if target_dtype == torch.float16:
+            return super().load_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
+        stage = torch.empty(tuple(source.shape), dtype=torch.float16, device=self.device)
+        self._copy(stage, source, numeric=False)
+        self._session.flush()
+        dest = (torch.empty if temporary else persistent_empty)(tuple(stage.shape), target_dtype, self.device)
+        dest.copy_(stage)
+        if not temporary:
+            record_numeric_tensor(dest)
+        return dest
+
+    def load_tensors(self, names, *, extents=None, temporary=False):
+        if not self.is_exl3:
+            return super().load_tensors(names, extents=extents, temporary=temporary)
+        import torch
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        names = tuple(names)
+        extents = (None,) * len(names) if extents is None else tuple(extents)
+        if len(extents) != len(names):
+            raise ValueError("tensor name and extent counts differ")
+        results: list[object | None] = [None] * len(names)
+        casts = []
+        plain = []
+        for index, (name, extent) in enumerate(zip(names, extents, strict=True)):
+            source = self._sources[name]
+            if extent is not None:
+                source = source[extent]
+            if source.dtype == torch.float16:
+                casts.append((index, source))
+            else:
+                plain.append((index, name, extent))
+        if plain:
+            values = super().load_tensors(
+                tuple(name for _, name, _ in plain),
+                extents=tuple(extent for _, _, extent in plain),
+                temporary=temporary,
+            )
+            for (index, _, _), value in zip(plain, values, strict=True):
+                results[index] = value
+        if casts:
+            stages = []
+            for _, source in casts:
+                stage = torch.empty(tuple(source.shape), dtype=torch.float16, device=self.device)
+                self._copy(stage, source, numeric=False)
+                stages.append(stage)
+            self._session.flush()
+            for (index, _), stage in zip(casts, stages, strict=True):
+                dest = (torch.empty if temporary else persistent_empty)(tuple(stage.shape), torch.bfloat16, self.device)
+                dest.copy_(stage)
+                if not temporary:
+                    record_numeric_tensor(dest)
+                results[index] = dest
+        return tuple(results)
+
+    def load_linear(self, prefix, *, rows=None, columns=None, temporary=False):
+        if not self.is_exl3:
+            return super().load_linear(prefix, rows=rows, columns=columns, temporary=temporary)
+        if f"{prefix}.trellis" in self._sources:
+            trellis = self._sources[f"{prefix}.trellis"]
+            if trellis.ndim != 3:
+                raise ValueError(f"{prefix}.trellis: expected 3D EXL3 trellis, got {tuple(trellis.shape)}")
+            in_features = int(trellis.shape[0]) * 16
+            out_features = int(trellis.shape[1]) * 16
+            if rows is not None and tuple(_aligned_range(rows, out_features, 1)) != (0, out_features):
+                raise ValueError(f"{prefix}: EXL3 dense projections require TP=1 full rows")
+            if columns is not None and tuple(_aligned_range(columns, in_features, 1)) != (0, in_features):
+                raise ValueError(f"{prefix}: EXL3 dense projections require TP=1 full columns")
+            return self.load_exl3_linear(prefix, temporary=temporary)
+        return self._load_exl3_plain_linear(prefix, rows=rows, columns=columns, temporary=temporary)
+
+    def load_linear_group(self, prefixes, *, row_ranges=None, column_range=None, scale_name="weight_scale",
+                          row_alignment=1, temporary=False):
+        prefixes = tuple(prefixes)
+        if self.is_exl3:
+            if prefixes and any(f"{prefix}.trellis" in self._sources for prefix in prefixes):
+                return self._load_exl3_linear_group(
+                    prefixes,
+                    row_ranges=row_ranges,
+                    column_range=column_range,
+                    row_alignment=row_alignment,
+                    temporary=temporary,
+                )
+            return self._load_exl3_plain_linear_group(
+                prefixes,
+                row_ranges=row_ranges,
+                column_range=column_range,
+                temporary=temporary,
+            )
+        return super().load_linear_group(
+            prefixes,
+            row_ranges=row_ranges,
+            column_range=column_range,
+            scale_name=scale_name,
+            row_alignment=row_alignment,
+            temporary=temporary,
+        )
+
+    def _load_exl3_plain_linear(self, prefix, *, rows=None, columns=None, temporary=False):
+        import torch
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        self._require_open()
+        name = f"{prefix}.weight"
+        if name not in self._sources:
+            raise ValueError(f"{prefix}: missing EXL3 trellis companion or plain weight")
+        source = self._sources[name]
+        if source.ndim != 2 or source.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            raise ValueError(
+                f"{name}: expected 2D FP16/BF16/FP32 unquantized weight, got {source.dtype} {tuple(source.shape)}"
+            )
+        r0, r1 = _aligned_range(rows, int(source.shape[0]), 1)
+        c0, c1 = _aligned_range(columns, int(source.shape[1]), 1)
+        view = source[r0:r1, c0:c1]
+        target_dtype = torch.bfloat16 if source.dtype == torch.float16 else source.dtype
+        alloc = torch.empty if temporary else persistent_empty
+        if source.dtype == torch.float16:
+            stage = torch.empty(tuple(view.shape), dtype=torch.float16, device=self.device)
+            self._copy(stage, view, numeric=False)
+            self._session.flush()
+            dest = alloc(tuple(view.shape), target_dtype, self.device)
+            dest.copy_(stage)
+            if not temporary:
+                record_numeric_tensor(dest)
+            return dest
+        dest = alloc(tuple(view.shape), target_dtype, self.device)
+        self._copy(dest, view, numeric=not temporary)
+        self._session.flush()
+        return dest
+
+    def _load_exl3_plain_linear_group(self, prefixes, *, row_ranges=None, column_range=None, temporary=False):
+        self._require_open()
+        prefixes = tuple(prefixes)
+        ranges = (None,) * len(prefixes) if row_ranges is None else tuple(row_ranges)
+        if not prefixes or len(ranges) != len(prefixes):
+            raise ValueError("EXL3 linear group requires matching prefixes and row_ranges")
+        parts = tuple(
+            self._load_exl3_plain_linear(prefix, rows=rows, columns=column_range, temporary=temporary)
+            for prefix, rows in zip(prefixes, ranges, strict=True)
+        )
+        if len(parts) == 1:
+            return parts[0]
+        import torch
+        from ignition.preparation.persistent import persistent_cat
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        columns = parts[0].shape[1]
+        if any(part.shape[1] != columns for part in parts):
+            raise ValueError("packed EXL3 projections must share input width")
+        result = (
+            torch.cat(parts, dim=0).contiguous()
+            if temporary
+            else persistent_cat(parts, dim=0)
+        )
+        if not temporary:
+            record_numeric_tensor(result)
+        return result
+
+    def _load_exl3_linear_group(self, prefixes, *, row_ranges=None, column_range=None, row_alignment=1,
+                                temporary=False):
+        import torch
+
+        self._require_open()
+        if self.shard.world_size != 1:
+            raise ValueError("Qwen3.8 EXL3 linear groups currently support TP=1 only")
+        if row_alignment != 1:
+            raise ValueError("EXL3 linear groups do not support row_alignment")
+        prefixes = tuple(prefixes)
+        if not prefixes:
+            raise ValueError("projection group must be nonempty")
+        ranges = (None,) * len(prefixes) if row_ranges is None else tuple(row_ranges)
+        if len(ranges) != len(prefixes):
+            raise ValueError("EXL3 linear group requires matching prefixes and row_ranges")
+
+        def source_features(prefix):
+            trellis = self._sources.get(f"{prefix}.trellis")
+            if trellis is None or trellis.ndim != 3 or trellis.dtype != torch.int16:
+                raise ValueError(f"{prefix}: missing 3D int16 EXL3 trellis weight")
+            return int(trellis.shape[0]) * 16, int(trellis.shape[1]) * 16
+
+        collapsed = []
+        index = 0
+        while index < len(prefixes):
+            prefix = prefixes[index]
+            in_features, out_features = source_features(prefix)
+            start, end = (0, out_features) if ranges[index] is None else tuple(
+                _aligned_range(ranges[index], out_features, 1)
+            )
+            next_index = index + 1
+            while next_index < len(prefixes) and prefixes[next_index] == prefix:
+                next_start, next_end = (0, out_features) if ranges[next_index] is None else tuple(
+                    _aligned_range(ranges[next_index], out_features, 1)
+                )
+                if (next_start, next_end) == (start, end) and (start, end) == (0, out_features):
+                    next_index += 1
+                    continue
+                if next_start != end:
+                    break
+                end = next_end
+                next_index += 1
+            if (start, end) != (0, out_features):
+                raise ValueError(
+                    f"{prefix}: EXL3 linear groups require full TP=1 row slices, got {(start, end)} of {out_features}"
+                )
+            if column_range is not None:
+                c0, c1 = _aligned_range(column_range, in_features, 1)
+                if (c0, c1) != (0, in_features):
+                    raise ValueError(f"{prefix}: EXL3 linear groups require full TP=1 column slices")
+            collapsed.append(prefix)
+            index = next_index
+        parts = tuple(self.load_exl3_linear(prefix, temporary=temporary) for prefix in collapsed)
+        return GroupedLinearWeights(parts=parts, widths=tuple(part.out_features for part in parts))
+
+    def load_exl3_linear(self, prefix: str, *, temporary: bool = False):
+        from hyperflare_recipes.components.exl3 import (
+            EXL3TrellisWeight,
+            exl3_bits_from_trellis,
+            validate_mul1_sentinel,
+        )
+        import torch
+
+        self._require_open()
+        if self.shard.world_size != 1:
+            raise ValueError("Qwen3.8 EXL3 dense projections currently support TP=1 only")
+        t_src = self._sources[f"{prefix}.trellis"]
+        suh_src = self._sources[f"{prefix}.suh"]
+        svh_src = self._sources[f"{prefix}.svh"]
+        mul1_src = self._sources[f"{prefix}.mul1"]
+        if t_src.ndim != 3 or t_src.dtype != torch.int16:
+            raise ValueError(
+                f"{prefix}.trellis: expected 3D int16, got {t_src.dtype} {tuple(t_src.shape)}"
+            )
+        if suh_src.dtype != torch.float16 or svh_src.dtype != torch.float16:
+            raise ValueError(
+                f"{prefix}: expected float16 suh/svh scales, got {suh_src.dtype} and {svh_src.dtype}"
+            )
+        bits = exl3_bits_from_trellis(tuple(t_src.shape), name=f"{prefix}.trellis")
+        in_features = int(t_src.shape[0]) * 16
+        out_features = int(t_src.shape[1]) * 16
+        trellis = self._load_exl3_companion(t_src, torch.int16, temporary=temporary)
+        suh = self._load_exl3_companion(suh_src, torch.float16, temporary=temporary)
+        svh = self._load_exl3_companion(svh_src, torch.float16, temporary=temporary)
+        if mul1_src.device.type == "meta":
+            mul1_tmp = torch.empty(tuple(mul1_src.shape), dtype=mul1_src.dtype, device=self.device)
+            self._copy(mul1_tmp, mul1_src, numeric=False)
+            self._session.flush()
+            validate_mul1_sentinel(mul1_tmp, name=f"{prefix}.mul1")
+        else:
+            validate_mul1_sentinel(mul1_src, name=f"{prefix}.mul1")
+        return EXL3TrellisWeight(
+            trellis=trellis,
+            suh=suh,
+            svh=svh,
+            bits=bits,
+            in_features=in_features,
+            out_features=out_features,
+            codebook="mul1",
+        )
+
+    def load_exl3_embedding(self, prefix: str, *, temporary: bool = False):
+        from hyperflare_recipes.components.exl3 import EXL3EmbeddingWeight
+        import torch
+
+        self._require_open()
+        if self.shard.world_size != 1:
+            raise ValueError("Qwen3.8 EXL3 embeddings currently support TP=1 only")
+        t_src = self._sources[f"{prefix}.trellis"]
+        s_src = self._sources[f"{prefix}.signs"]
+        if t_src.ndim != 2 or t_src.dtype != torch.int16:
+            raise ValueError(
+                f"{prefix}.trellis: expected 2D int16 EXL3 embedding trellis, got {t_src.dtype} {tuple(t_src.shape)}"
+            )
+        if s_src.ndim != 2 or s_src.dtype != torch.float16 or s_src.shape[1] != 256:
+            raise ValueError(
+                f"{prefix}.signs: expected 2D float16 [groups, 256] signs, got {s_src.dtype} {tuple(s_src.shape)}"
+            )
+        groups = int(s_src.shape[0])
+        if groups <= 0 or int(t_src.shape[1]) % groups:
+            raise ValueError(f"{prefix}: invalid EXL3 embedding group geometry {tuple(t_src.shape)} / {tuple(s_src.shape)}")
+        trellis = self._load_exl3_companion(t_src, torch.int16, temporary=temporary)
+        signs = self._load_exl3_companion(s_src, torch.float16, temporary=temporary)
+        return EXL3EmbeddingWeight(
+            trellis=trellis,
+            signs=signs,
+            vocab_size=int(t_src.shape[0]),
+            hidden_size=int(getattr(self.geometry, "hidden_size", groups * 256)),
+            words_per_group=int(t_src.shape[1]) // groups,
+        )
+
+    def _load_exl3_companion(self, source, dtype: torch.dtype, *, temporary: bool = False):
+        import torch
+
+        if source.device.type != "meta":
+            value = source.clone() if temporary else persistent_copy(source)
+            if value.dtype != dtype:
+                value = value.to(dtype)
+            return value if temporary else value.contiguous()
+        destination = (torch.empty if temporary else persistent_empty)(
+            tuple(source.shape), dtype, self.device
+        )
+        self._copy(destination, source, numeric=not temporary)
+        self._session.flush()
+        return destination
+
+    def _load_exl3_swiglu_experts(self, prefix: str, ids: Sequence[int], *, temporary: bool = False):
+        from hyperflare_recipes.components.exl3 import (
+            EXL3SwiGLURoutedExpertsWeight,
+            exl3_bits_from_trellis,
+            validate_mul1_sentinel,
+        )
+        import torch
+
+        self._require_open()
+        if self.shard.world_size != 1:
+            raise ValueError("Qwen3.8 EXL3 routed experts currently support TP=1 only")
+        ids = tuple(ids)
+        if not ids:
+            raise ValueError(f"{prefix}: Qwen3.8 EXL3 routed experts require at least one expert id")
+        projections = ("gate_proj", "up_proj", "down_proj")
+        e0 = ids[0]
+        bits: dict[str, int | float] = {}
+        shapes: dict[tuple[str, str], tuple[int, ...]] = {}
+        mul1_dtypes: dict[str, object] = {}
+        mul1_shapes: dict[str, tuple[int, ...]] = {}
+        for projection in projections:
+            base = f"{prefix}.{e0}.{projection}"
+            for suffix in ("trellis", "suh", "svh", "mul1"):
+                if f"{base}.{suffix}" not in self._sources:
+                    raise ValueError(f"{base}.{suffix}: required EXL3 expert tensor is missing")
+            trellis = self._sources[f"{base}.trellis"]
+            if trellis.ndim != 3 or trellis.dtype != torch.int16:
+                raise ValueError(
+                    f"{base}.trellis: expected 3D int16 EXL3 trellis, got {trellis.dtype} {tuple(trellis.shape)}"
+                )
+            bits[projection] = exl3_bits_from_trellis(tuple(trellis.shape), name=f"{base}.trellis")
+            for suffix in ("trellis", "suh", "svh"):
+                shapes[projection, suffix] = tuple(self._sources[f"{base}.{suffix}"].shape)
+            mul1_dtypes[projection] = self._sources[f"{base}.mul1"].dtype
+            mul1_shapes[projection] = tuple(self._sources[f"{base}.mul1"].shape)
+        for expert in ids:
+            for projection in projections:
+                base = f"{prefix}.{expert}.{projection}"
+                for suffix in ("trellis", "suh", "svh", "mul1"):
+                    if f"{base}.{suffix}" not in self._sources:
+                        raise ValueError(f"{base}.{suffix}: required EXL3 expert tensor is missing")
+                if self._sources[f"{base}.mul1"].dtype != mul1_dtypes[projection]:
+                    raise ValueError(f"{base}.mul1: dtype differs across experts")
+                if tuple(self._sources[f"{base}.mul1"].shape) != mul1_shapes[projection]:
+                    raise ValueError(f"{base}.mul1: shape differs across experts")
+                for suffix in ("trellis", "suh", "svh"):
+                    source = self._sources[f"{base}.{suffix}"]
+                    if tuple(source.shape) != shapes[projection, suffix]:
+                        raise ValueError(
+                            f"{base}.{suffix}: expected shape {shapes[projection, suffix]}, got {tuple(source.shape)}"
+                        )
+        first_source = self._sources[f"{prefix}.{e0}.gate_proj.trellis"]
+        if first_source.device.type != "meta":
+            def stack(projection: str, suffix: str, dtype) -> torch.Tensor:
+                return torch.stack(
+                    tuple(self._sources[f"{prefix}.{expert}.{projection}.{suffix}"] for expert in ids),
+                    dim=0,
+                ).to(dtype).contiguous()
+
+            for expert in ids:
+                for projection in projections:
+                    validate_mul1_sentinel(
+                        self._sources[f"{prefix}.{expert}.{projection}.mul1"],
+                        name=f"{prefix}.{expert}.{projection}.mul1",
+                    )
+            return EXL3SwiGLURoutedExpertsWeight(
+                gate_trellis=stack("gate_proj", "trellis", torch.int16),
+                gate_suh=stack("gate_proj", "suh", torch.float16),
+                gate_svh=stack("gate_proj", "svh", torch.float16),
+                up_trellis=stack("up_proj", "trellis", torch.int16),
+                up_suh=stack("up_proj", "suh", torch.float16),
+                up_svh=stack("up_proj", "svh", torch.float16),
+                down_trellis=stack("down_proj", "trellis", torch.int16),
+                down_suh=stack("down_proj", "suh", torch.float16),
+                down_svh=stack("down_proj", "svh", torch.float16),
+                gate_bits=bits["gate_proj"],
+                up_bits=bits["up_proj"],
+                down_bits=bits["down_proj"],
+                num_experts=len(ids),
+                hidden_size=int(self.geometry.hidden_size),
+                intermediate_size=int(self.geometry.moe_intermediate_size),
+                codebook="mul1",
+            )
+        count = len(ids)
+        alloc = torch.empty if temporary else persistent_empty
+        tensors = {}
+        for projection in projections:
+            for suffix in ("trellis", "suh", "svh"):
+                dtype = torch.int16 if suffix == "trellis" else torch.float16
+                tensors[projection, suffix] = alloc(
+                    (count, *shapes[projection, suffix]), dtype=dtype, device=self.device
+                )
+        mul1 = {
+            projection: torch.empty(
+                (count, *mul1_shapes[projection]),
+                dtype=mul1_dtypes[projection],
+                device=self.device,
+            )
+            for projection in projections
+        }
+        for index, expert in enumerate(ids):
+            for projection in projections:
+                base = f"{prefix}.{expert}.{projection}"
+                for suffix in ("trellis", "suh", "svh"):
+                    self._copy(
+                        tensors[projection, suffix][index],
+                        self._sources[f"{base}.{suffix}"],
+                        numeric=not temporary,
+                    )
+                self._copy(mul1[projection][index], self._sources[f"{base}.mul1"], numeric=False)
+            if (index + 1) % 64 == 0:
+                self._session.flush()
+        self._session.flush()
+        for index, expert in enumerate(ids):
+            for projection in projections:
+                validate_mul1_sentinel(
+                    mul1[projection][index], name=f"{prefix}.{expert}.{projection}.mul1"
+                )
+        return EXL3SwiGLURoutedExpertsWeight(
+            gate_trellis=tensors["gate_proj", "trellis"],
+            gate_suh=tensors["gate_proj", "suh"],
+            gate_svh=tensors["gate_proj", "svh"],
+            up_trellis=tensors["up_proj", "trellis"],
+            up_suh=tensors["up_proj", "suh"],
+            up_svh=tensors["up_proj", "svh"],
+            down_trellis=tensors["down_proj", "trellis"],
+            down_suh=tensors["down_proj", "suh"],
+            down_svh=tensors["down_proj", "svh"],
+            gate_bits=bits["gate_proj"],
+            up_bits=bits["up_proj"],
+            down_bits=bits["down_proj"],
+            num_experts=count,
+            hidden_size=int(self.geometry.hidden_size),
+            intermediate_size=int(self.geometry.moe_intermediate_size),
+            codebook="mul1",
+        )
+
     def _selected_names(self):
         excluded = excluded_weight_components(language_model_only=self.language_model_only)
         return {
@@ -472,6 +939,10 @@ class QwenWeightLoader(DirectWeightLoader):
         g = self.geometry
         ids = _expert_ids(layer, expert_ids, geometry=g)
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
+        if self.is_exl3:
+            if scale_scratch is not None:
+                raise ValueError("Qwen3.8 EXL3 routed experts do not use compressed expert scale scratch")
+            return self._load_exl3_swiglu_experts(prefix, ids)
         fmt, mode = expert_format(self.quantization, prefix)
         activation_options = {}
         use_a4_prefill = bool(self.force_moe_decode_a16 and self.moe_prefill_activation != "a16")

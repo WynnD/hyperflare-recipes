@@ -69,6 +69,13 @@ class MTPWeightLoader(QwenWeightLoader):
         g = self.geometry
         ids = _expert_ids(0, expert_ids, geometry=g)
         prefix = "mtp.layers.0.mlp.experts"
+        if self.is_exl3:
+            if self.expert_quantization is not None:
+                raise ValueError(
+                    "Qwen3.8 EXL3 MTP experts are loaded from checkpoint precision; "
+                    "--mtp-expert-quantization is not supported"
+                )
+            return self._load_exl3_swiglu_experts(prefix, ids)
         if f"{prefix}.gate_up_proj" in self._sources and f"{prefix}.down_proj" in self._sources:
             if self.expert_quantization != "nvfp4":
                 raise CheckpointError(
@@ -121,6 +128,15 @@ class MTPWeightLoader(QwenWeightLoader):
     def load_shared(self):
         prefix = "mtp.layers.0.mlp"
         first, last = self.shard.partition(self.geometry.shared_expert_intermediate_size, alignment=16)
+        if self.is_exl3:
+            gate_up = self.load_linear_group(
+                tuple(f"{prefix}.shared_expert.{p}" for p in ("gate_proj", "up_proj")),
+                row_ranges=((first, last), (first, last)),
+            )
+            down = self.load_linear(f"{prefix}.shared_expert.down_proj", columns=(first, last))
+            return SharedExpertWeights(
+                gate_up, down, self.load_tensor(f"{prefix}.shared_expert_gate.weight")
+            )
         gate_up = persistent_cat(self.load_tensors(tuple(f"{prefix}.shared_expert.{p}.weight"
             for p in ("gate_proj", "up_proj")), extents=(slice(first, last),) * 2, temporary=True))
         return SharedExpertWeights(gate_up,

@@ -73,6 +73,9 @@ def validate_qwen38_exl3_config(raw_config: Mapping[str, Any]) -> None:
     quant = raw_config.get("quantization_config")
     if not is_exl3_quantization(quant):
         raise ValueError("expected quantization_config with quant_method='exl3'")
+    codebook = quant.get("codebook", "mul1")
+    if not isinstance(codebook, str) or codebook.strip().lower() != "mul1":
+        raise ValueError(f"unsupported EXL3 codebook {codebook!r}; expected 'mul1'")
 
 
 def estimate_qwen38_exl3_bytes(

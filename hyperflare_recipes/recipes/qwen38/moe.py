@@ -295,7 +295,25 @@ class PreparedSharedExpert(PreparedMLP):
             raise ValueError("shared expert input must be BF16 [tokens, hidden_size]")
         hidden_size = source.shape[1]
         def geometry(weight):
-            return tuple(reversed(weight.shape)) if isinstance(weight, torch.Tensor) else (weight.in_features, weight.out_features)
+            from hyperflare_recipes.components.weights import GroupedLinearWeights
+
+            if isinstance(weight, torch.Tensor):
+                return tuple(reversed(weight.shape))
+            if isinstance(weight, GroupedLinearWeights):
+                if not weight.parts or len(weight.parts) != len(weight.widths):
+                    raise ValueError("grouped shared projections require matching parts and widths")
+                def part_geometry(part):
+                    if isinstance(part, torch.Tensor):
+                        return tuple(reversed(part.shape))
+                    return part.in_features, part.out_features
+                geometries = tuple(part_geometry(part) for part in weight.parts)
+                in_features = geometries[0][0]
+                if any(features != in_features for features, _ in geometries):
+                    raise ValueError("grouped shared projections must share input width")
+                if any(out != width for (_, out), width in zip(geometries, weight.widths, strict=True)):
+                    raise ValueError("grouped shared projection widths differ from output widths")
+                return in_features, sum(weight.widths)
+            return weight.in_features, weight.out_features
 
         intermediate = geometry(weights.down)[0]
         if geometry(weights.gate_up) != (hidden_size, 2 * intermediate):
@@ -440,13 +458,34 @@ class PreparedQwenMoe:
             scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source,
             encoded=None if dense_activation_mode == "a16" else shared_encoding,
             include_gate=not self._packed_router_gate, dense_activation_mode=dense_activation_mode)
+        from hyperflare_recipes.components.exl3 import (
+            EXL3SwiGLURoutedExpertsWeight,
+            PreparedEXL3SwiGLURoutedExperts,
+        )
+
+        tokens = int(source.shape[0])
+        if isinstance(weights.experts, EXL3SwiGLURoutedExpertsWeight):
+            self.experts = PreparedEXL3SwiGLURoutedExperts(
+                source,
+                weights.experts,
+                self.router.ids,
+                self.router.weights,
+                self.routed_output,
+                session=session,
+                name=f"{name}.experts",
+                workspace=workspace,
+                reserve_sms=reserve_sms,
+            )
+            self.supports_row_shard_a4 = False
+            self.local_shared = None
+            self.concurrent_shared = None
+            return
         use_a4_prefill = bool(prefill and weights.experts_a4_prefill)
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan, a4_prefill=use_a4_prefill,
             a4_prefill_terms=weights.experts_a4_prefill_terms if use_a4_prefill else None,
             reserve_sms=reserve_sms)
-        tokens = int(source.shape[0])
         self.supports_row_shard_a4 = bool(
             allow_row_shard_a4
             and prefill

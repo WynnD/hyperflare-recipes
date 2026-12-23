@@ -565,12 +565,13 @@ class LookaheadInputs:
 
 def _read_small(manifest: CheckpointManifest, name: str) -> torch.Tensor:
     metadata = manifest.tensors[name]
-    if metadata.nbytes > 1024:
+    limit = 8192 if name.endswith(".ngram_embedding.head_bias") else 1024
+    if metadata.nbytes > limit:
         raise ValueError(f"{name} exceeds the PLE geometry/scalar read limit")
     from ignition.preparation.checkpoint_source import read_small_tensor, source_for
 
     if source_for(manifest.snapshot) is not None:
-        return read_small_tensor(manifest, name, limit=1024)
+        return read_small_tensor(manifest, name, limit=limit)
     with safe_open(
         manifest.snapshot / metadata.shard, framework="pt", device="cpu"
     ) as source:
@@ -585,6 +586,10 @@ def _read_small(manifest: CheckpointManifest, name: str) -> torch.Tensor:
 
 def _ple_is_fp8(manifest: CheckpointManifest) -> bool:
     return f"{PLE_PREFIX}.ngram_embedding.weight_scale" in manifest.tensors
+
+
+def _ple_is_exl3(manifest: CheckpointManifest) -> bool:
+    return f"{PLE_PREFIX}.ngram_embedding.shard_0.trellis" in manifest.tensors
 
 
 def _caps(config: dict, device, tokens: int, sequences: int, *, rank=0, world_size=1, quant_mode: str = "nvfp4_group16"):
@@ -605,6 +610,7 @@ def _caps(config: dict, device, tokens: int, sequences: int, *, rank=0, world_si
         table_alignment=config["make_ngram_vocab_size_divisible_by"],
         quant_mode=quant_mode,
         table_memory="io_uring",
+        scale_dtype=torch.float16 if quant_mode == "exl3_ngram_4bit" else None,
     )
 
 
@@ -612,6 +618,9 @@ def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1, 
     """Validate exact checkpoint geometry without allocating its table."""
     g = manifest.geometry
     fp8 = _ple_is_fp8(manifest)
+    exl3 = _ple_is_exl3(manifest)
+    if fp8 and exl3:
+        raise ValueError("PLE checkpoint cannot combine FP8 and EXL3 table storage")
     if raw_config is None:
         raw_config = json.loads((manifest.snapshot / "config.json").read_text())
     config = raw_config["text_config"]
@@ -624,16 +633,37 @@ def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1, 
             "make_ngram_vocab_size_divisible_by": g.ple_table_alignment,
             **config,
         }
+    if exl3:
+        prime_sizes = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.head_vocab_sizes")
+        table_offsets = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.head_offsets")
+        multipliers = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.layer_multipliers")
+        quant_mode = "exl3_ngram_4bit"
+    else:
+        prime_sizes = _read_small(manifest, f"{PLE_PREFIX}.ngram_heads_vocab_sizes")
+        table_offsets = _read_small(manifest, f"{PLE_PREFIX}.ngram_heads_offsets")
+        multipliers = _read_small(manifest, f"{PLE_PREFIX}.layer_multipliers")
+        quant_mode = "fp8_e4m3_per_tensor" if fp8 else "nvfp4_group16"
     caps = _caps(config, torch.device(device), 1, 1, rank=rank, world_size=world_size,
-                 quant_mode="fp8_e4m3_per_tensor" if fp8 else "nvfp4_group16")
+                 quant_mode=quant_mode)
     geometry = ple_embedding.compute_geometry(
         caps,
-        prime_sizes=_read_small(manifest, f"{PLE_PREFIX}.ngram_heads_vocab_sizes"),
-        table_offsets=_read_small(manifest, f"{PLE_PREFIX}.ngram_heads_offsets"),
-        multipliers=_read_small(manifest, f"{PLE_PREFIX}.layer_multipliers"),
+        prime_sizes=prime_sizes,
+        table_offsets=table_offsets,
+        multipliers=multipliers,
     )
     layout = ple_embedding.storage_layout(caps, geometry=geometry)
-    if fp8:
+    if exl3:
+        if (
+            layout.weight_dtype != torch.int16
+            or layout.weight_shape[1] != 41
+            or layout.weight_scale_shape != (caps.head_count, caps.head_dim)
+            or layout.weight_scale_dtype != torch.float16
+            or layout.weight_scale_2_shape is not None
+        ):
+            raise ValueError(
+                "EXL3 PLE checkpoint requires int16 trellis rows of 41 words and one FP16 head_bias plane"
+            )
+    elif fp8:
         if getattr(layout, "weight_scale_shape", None) not in (None, (0,), (1,)):
             raise ValueError(f"FP8 PLE layout unexpectedly requested scale plane {layout.weight_scale_shape}")
         if layout.weight_shape != (g.ple_table_rows // world_size, g.ple_embedding_width):
@@ -678,10 +708,22 @@ class PLETable:
         device = torch.device(device)
         g = manifest.geometry
         fp8 = _ple_is_fp8(manifest)
+        exl3 = _ple_is_exl3(manifest)
         raw_config = json.loads((manifest.snapshot / "config.json").read_text())
-        allow_bf16_norms = fp8 or is_compressed_tensors_quantization(raw_config)
+        allow_bf16_norms = fp8 or exl3 or is_compressed_tensors_quantization(raw_config)
         config, layout = table_layout(manifest, device, raw_config=raw_config)
-        if fp8:
+        if exl3:
+            scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.head_bias")
+            if (
+                scale.dtype != torch.float16
+                or tuple(scale.shape) != (16, 160)
+                or not bool(torch.isfinite(scale).all())
+            ):
+                raise ValueError("EXL3 PLE head_bias must be a finite FP16 [16, 160] tensor")
+            plane_specs = (("trellis", 41, "I16"),)
+            weight_cols = 82
+            table_bytes = g.ple_table_rows * 82
+        elif fp8:
             scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale")
             if scale.dtype != torch.bfloat16 or scale.shape not in ((), (1,)) or not bool(torch.isfinite(scale.float()).all() & (scale.float() > 0).all()):
                 raise ValueError("FP8 PLE global scale must be a finite positive BF16 scalar")
@@ -727,14 +769,21 @@ class PLETable:
                     prefetch_mailbox.host_view.zero_()
                 ready = torch.cuda.Event(external=True)
                 ready.record(torch.cuda.current_stream(device))
-                scales_buf = None if fp8 else torch.zeros((tokens * heads, g.ple_scale_width), dtype=torch.uint8, device=device)
+                if exl3:
+                    weights_buf = torch.zeros((tokens * heads, 82), dtype=torch.uint8, device=device)
+                    scales_buf = None
+                    global_scale = 0.0
+                else:
+                    weights_buf = torch.zeros((tokens * heads, weight_cols), dtype=torch.uint8, device=device)
+                    scales_buf = None if fp8 else torch.zeros((tokens * heads, g.ple_scale_width), dtype=torch.uint8, device=device)
+                    global_scale = float(scale.float().item())
                 table = cls(config, layout, ple_embedding.allocate_geometry(layout.geometry, device=device,
                     allocate=persistent_empty),
                     persistent_empty(scale.shape, scale.dtype, device).copy_(scale),
-                    torch.zeros((tokens * heads, weight_cols), dtype=torch.uint8, device=device),
+                    weights_buf,
                     scales_buf,
                     torch.full((tokens, heads), -1, dtype=torch.int64, device=device), mailbox, ready, tuple(sources),
-                    float(scale.float().item()), prefetch_mailbox=prefetch_mailbox,
+                    global_scale, prefetch_mailbox=prefetch_mailbox,
                     allow_bf16_norms=allow_bf16_norms)
             except BaseException:
                 if prefetch_mailbox is not None:
@@ -765,21 +814,31 @@ class PLETable:
             hashes[target] = list(getattr(self.layout.geometry, name))
         weight_shape = getattr(self.layout, "weight_shape", None)
         caps = self.layout.caps
-        fp8 = self.scales is None and len(self.sources) == 1
-        if weight_shape is not None:
+        exl3 = getattr(caps, "quant_mode", None) == "exl3_ngram_4bit"
+        fp8 = self.scales is None and len(self.sources) == 1 and not exl3
+        if exl3:
+            padded = getattr(getattr(self.layout, "geometry", None), "padded_vocab_size", None)
+            if isinstance(padded, int):
+                table_rows = padded
+            elif weight_shape is not None:
+                table_rows = weight_shape[0] * getattr(caps, "tp_size", 1)
+            else:
+                table_rows = TABLE_ROWS
+            embedding_width = getattr(caps, "embedding_dim", 2560) // getattr(caps, "head_count", 16)
+        elif weight_shape is not None:
             table_rows = weight_shape[0] * getattr(caps, "tp_size", 1)
             embedding_width = caps.embedding_dim // caps.head_count
         else:
             table_rows = TABLE_ROWS
             embedding_width = 160
         table = dict(layer=1, rows=table_rows, embedding_width=embedding_width,
-            scale_block=0 if fp8 else 16,
-            encoding="FP8_E4M3_GLOBAL" if fp8 else "NVFP4_E4M3_GLOBAL",
-            weight_buffer="ple_weights", scale_buffer="" if fp8 else "ple_scales",
+            scale_block=0 if (fp8 or exl3) else 16,
+            encoding="EXL3_NGRAM_4BIT" if exl3 else ("FP8_E4M3_GLOBAL" if fp8 else "NVFP4_E4M3_GLOBAL"),
+            weight_buffer="ple_weights", scale_buffer="" if (fp8 or exl3) else "ple_scales",
             hash_buffer="ple_hashes", ready_event="ple_ready", request_buffer="ple_requests",
             **({"prefetch_buffer": "ple_prefetch"} if self.prefetch_mailbox is not None else {}),
-            global_scale=self.global_scale, hash=hashes)
-        plane_names = ("weights",) if fp8 else ("weights", "scales")
+            global_scale=0.0 if exl3 else self.global_scale, hash=hashes)
+        plane_names = ("weights",) if (fp8 or exl3) else ("weights", "scales")
         for name, sources in zip(plane_names, self.sources, strict=True):
             table[name] = [dict(path=str(source.path), offset=source.offset, nbytes=source.nbytes)
                            for source in sources]

@@ -146,7 +146,7 @@ def test_prepared_attention_validates_qk_norms(monkeypatch):
 
     monkeypatch.setattr(attention_mod, "declare", lambda *args, **kwargs: None)
     monkeypatch.setattr(attention_mod, "register_finalizer", lambda *args, **kwargs: None)
-    monkeypatch.setattr(attention_mod, "QuantizedProjection", lambda *args, **kwargs: None)
+    monkeypatch.setattr(attention_mod, "prepare_projection", lambda *args, **kwargs: None)
     monkeypatch.setattr(attention_mod.qsa, "Caps", lambda **kwargs: SimpleNamespace(**kwargs))
     monkeypatch.setattr(attention_mod.qsa, "invocation_from_tensors", lambda *args, **kwargs: kwargs)
     monkeypatch.setattr(attention_mod.qsa, "plan", lambda *args, **kwargs: DummyPlan())

@@ -106,6 +106,7 @@ class ModelWeights:
     steering: SteeringSidecar | None = None
     lm_head: object | None = None
     dense_activation_mode: str = "auto"
+    embed_tokens: object | None = None
 
     @property
     def target_lm_head(self):
@@ -142,7 +143,12 @@ class ModelWeights:
         excluded = excluded_weight_components(language_model_only=language_model_only)
         stored = sum(tensor.nbytes for tensor in manifest.tensors.values()
                      if tensor.component not in excluded)
-        if tiered_packer is not None:
+        is_exl3 = "__exl3__" in (getattr(manifest, "quantized_layers", None) or {})
+        if is_exl3:
+            # EXL3 checkpoints load directly into compact prepared storage; leave only
+            # transient staging headroom beyond the resident stored bytes.
+            required_bytes = stored // shard.world_size + (512 << 20)
+        elif tiered_packer is not None:
             # Routed experts stream one layer at a time to external extent segments; only resident
             # dense, attention, and embedding weights plus one layer of transient staging occupy VRAM.
             required_bytes = 16 << 30
@@ -186,13 +192,22 @@ class ModelWeights:
                 for temporary in (False, True):
                     selected = tuple(name for name in names
                         if (packed and name in ("input_mix_weight_down", "block_inject_weight")) == temporary)
-                    if selected:
-                        parameters(tuple(f"{prefix}.{name}.weight" for name in selected),
-                                   tuple(extents.get(f"{name}.weight") for name in selected), temporary=temporary)
+                if selected:
+                    parameters(tuple(f"{prefix}.{name}.weight" for name in selected),
+                               tuple(extents.get(f"{name}.weight") for name in selected), temporary=temporary)
                 packed_down_projection(tree.get_submodule(prefix))
 
-            parameters((f"{TEXT_PREFIX}.embed_tokens.weight",))
-            lm_head_is_quantized = "lm_head" in (getattr(manifest, "quantized_layers", None) or ())
+            embed_tokens = None
+            embed_prefix = f"{TEXT_PREFIX}.embed_tokens"
+            if f"{embed_prefix}.trellis" in manifest.tensors:
+                if not is_exl3:
+                    raise ValueError(f"{embed_prefix}: EXL3 embedding trellis requires an EXL3 checkpoint")
+                embed_tokens = loader.load_exl3_embedding(embed_prefix)
+            else:
+                parameters((f"{embed_prefix}.weight",))
+            lm_head_is_quantized = (
+                is_exl3 or "lm_head" in (getattr(manifest, "quantized_layers", None) or ())
+            )
             head = loader.load_linear(
                 "lm_head",
                 rows=shard.partition(g.vocab_size),
@@ -262,7 +277,7 @@ class ModelWeights:
         )
         return cls(tree, tuple(layers), vision,
                    allocated_tensor_bytes(device) - before, shard, g, steering, packed_head,
-                   "a16" if force_dense_a16 else "auto")
+                   "a16" if force_dense_a16 else "auto", embed_tokens)
 
 
 @dataclass(frozen=True)
@@ -881,7 +896,8 @@ class PreparedDecoder:
                 torch.zeros(row_shape, dtype=torch.uint8, device=source.device),
                 torch.zeros(mma_shape, dtype=torch.uint8, device=source.device),
             )
-        self.embedding = PreparedEmbedding(language.embed_tokens.weight, state.ple.token_ids,
+        embedding_weight = weights.embed_tokens if weights.embed_tokens is not None else language.embed_tokens.weight
+        self.embedding = PreparedEmbedding(embedding_weight, state.ple.token_ids,
             scratch.embedding, num_rows=state.gdn.num_tokens, session=session, name=f"{name}.embedding")
         # A non-terminal chunk without classic MTP draft-residual retention never consumes the final
         # layer's residual stream. When the final layer is QSA and not a DFlash2 feature tap, only
@@ -1506,11 +1522,17 @@ class PreparedDecoder:
                 self.lm_head = UnquantizedProjection(scratch.sample_hidden, lm_head_weight,
                     local_out, session=session, name=f"{name}.lm_head")
             else:
-                from hyperflare_recipes.components.linear import QuantizedProjection
+                from hyperflare_recipes.components.linear import prepare_projection
 
-                self.lm_head = QuantizedProjection(scratch.sample_hidden, lm_head_weight,
-                    local_out, session=session, name=f"{name}.lm_head",
-                    activation_mode=dense_activation_mode, workspace=workspaces)
+                self.lm_head = prepare_projection(
+                    scratch.sample_hidden,
+                    lm_head_weight,
+                    local_out,
+                    session=session,
+                    name=f"{name}.lm_head",
+                    workspace=workspaces,
+                    activation_mode=dense_activation_mode,
+                )
             self.local_logits = local_out
         else:
             from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection

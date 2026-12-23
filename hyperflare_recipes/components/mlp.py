@@ -16,9 +16,12 @@ from hyperflare_recipes.components.dense_epilogues import (
     supports_fused_act_nvfp4_down,
     supports_fused_swiglu_down,
 )
-from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
-from hyperflare_recipes.components.weights import MLPWeights
+from hyperflare_recipes.components.exl3 import EXL3TrellisWeight
+from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection, prepare_projection
+from hyperflare_recipes.components.weights import GroupedLinearWeights, MLPWeights
 from ignition.preparation.tuning import declare
+
+_ORIGINAL_PREPARE_PROJECTION = prepare_projection
 
 
 @dataclass(frozen=True)
@@ -75,6 +78,25 @@ class PreparedMLP:
                 if bias is not None or preencoded is not None:
                     raise ValueError("block-FP8 MLP projections do not support bias or preencoded MXFP8 inputs")
                 return BlockFP8Projection(input, weight, out, session=session, name=f"{name}.{suffix}")
+            if isinstance(weight, (GroupedLinearWeights, EXL3TrellisWeight)):
+                from hyperflare_recipes.components import linear as linear_module
+
+                prepare = (
+                    prepare_projection
+                    if prepare_projection is not _ORIGINAL_PREPARE_PROJECTION
+                    else linear_module.prepare_projection
+                )
+                return prepare(
+                    input,
+                    weight,
+                    out,
+                    session=session,
+                    name=f"{name}.{suffix}",
+                    workspace=workspace,
+                    activation_mode=activation_mode,
+                    bias=bias,
+                    encoded=preencoded,
+                )
             if isinstance(weight, torch.Tensor):
                 if preencoded is not None:
                     raise ValueError("unquantized MLP projections do not support preencoded MXFP8 inputs")

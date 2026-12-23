@@ -90,8 +90,8 @@ def session(monkeypatch):
 
     for module in (attention, vision, ple, varlen_attention):
         monkeypatch.setattr(module, "register_finalizer", finalizer)
-    for module in (attention, vision):
-        monkeypatch.setattr(module, "QuantizedProjection", lambda *args, **kwargs: None)
+    monkeypatch.setattr(attention, "prepare_projection", lambda *args, **kwargs: None)
+    monkeypatch.setattr(vision, "QuantizedProjection", lambda *args, **kwargs: None)
 
     return value
 

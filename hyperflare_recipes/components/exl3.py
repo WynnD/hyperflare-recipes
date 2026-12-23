@@ -3,7 +3,7 @@
 
 """Reusable ExLlamaV3 (MUL1) utilities, weights, and CUDA-graph-safe prepared operators.
 
-Provides shared EXL3 MUL1 validation helpers and three composable operators backed by
+Provides shared EXL3 MUL1 validation helpers and composable operators backed by
 ``b12x`` W4A16 ``trellis_t256`` kernels and CuTe DSL Hadamard-128 transforms:
 
 - ``EXL3TrellisWeight`` / ``TrellisProjection``: dense EXL3 linear projections.
@@ -12,6 +12,8 @@ Provides shared EXL3 MUL1 validation helpers and three composable operators back
 - ``EXL3RoutedExpertsWeight`` / ``PreparedEXL3RoutedExperts``: routed EXL3 MoE
   execution using either the Ampere/Ada 2-kernel fused small-M path or the
   W4A16 trellis GEMM + Hadamard-128 pipeline.
+- ``EXL3SwiGLURoutedExpertsWeight`` / ``PreparedEXL3SwiGLURoutedExperts``:
+  SwiGLU routed EXL3 MoE execution with the same small-M and W4A16 pipelines.
 
 Scratch pools and split-K barrier lock buffers are scoped to ``PreparationSession``
 and partitioned by ``(device, workspace)`` so concurrent streams never alias
@@ -241,6 +243,7 @@ class _EXL3MoEStreamPool:
         self._max_blocks = 0
         self.pre_in: torch.Tensor | None = None
         self.w1_out: torch.Tensor | None = None
+        self.up_out: torch.Tensor | None = None
         self.w2_in: torch.Tensor | None = None
         self.w2_out: torch.Tensor | None = None
         self.ones_w: torch.Tensor | None = None
@@ -297,6 +300,10 @@ class _EXL3MoEStreamPool:
             if self._max_inter_elems > 0 and (self.w1_out is None or self.w1_out.numel() < self._max_inter_elems):
                 self.w1_out = torch.empty((self._max_inter_elems,), dtype=torch.float16, device=self.device)
                 self.w2_in = torch.empty((self._max_inter_elems,), dtype=torch.float16, device=self.device)
+            if self._max_inter_elems > 0 and (
+                self.up_out is None or self.up_out.numel() < self._max_inter_elems
+            ):
+                self.up_out = torch.empty((self._max_inter_elems,), dtype=torch.float16, device=self.device)
             if self._max_tk > 0 and (self.ones_w is None or self.ones_w.numel() < self._max_tk):
                 self.ones_w = torch.ones((self._max_tk,), dtype=torch.float32, device=self.device)
             if self._max_packed_slots > 0 and (
@@ -447,7 +454,10 @@ def release_exl3_session_state(session: object | None) -> None:
     """Release all EXL3 scratch pools and helper references associated with ``session``."""
     if session is None:
         return
-    state = _SESSION_STATES.pop(session, None)
+    try:
+        state = _SESSION_STATES.pop(session, None)
+    except TypeError:
+        return
     if state is not None:
         state.release()
 
@@ -945,6 +955,37 @@ class EXL3RoutedExpertsWeight:
     @property
     def device(self) -> torch.device:
         return self.w1_trellis.device
+
+
+@weight_container((
+    "gate_trellis", "gate_suh", "gate_svh",
+    "up_trellis", "up_suh", "up_svh",
+    "down_trellis", "down_suh", "down_svh",
+))
+@dataclass(frozen=True)
+class EXL3SwiGLURoutedExpertsWeight:
+    """Resident stacked EXL3 MUL1 SwiGLU routed expert weights."""
+
+    gate_trellis: torch.Tensor  # [E, H//16, I//16, 16*gate_bits] int16
+    gate_suh: torch.Tensor      # [E, H] float16
+    gate_svh: torch.Tensor      # [E, I] float16
+    up_trellis: torch.Tensor    # [E, H//16, I//16, 16*up_bits] int16
+    up_suh: torch.Tensor        # [E, H] float16
+    up_svh: torch.Tensor        # [E, I] float16
+    down_trellis: torch.Tensor  # [E, I//16, H//16, 16*down_bits] int16
+    down_suh: torch.Tensor      # [E, I] float16
+    down_svh: torch.Tensor      # [E, H] float16
+    gate_bits: int | float
+    up_bits: int | float
+    down_bits: int | float
+    num_experts: int
+    hidden_size: int
+    intermediate_size: int
+    codebook: str = "mul1"
+
+    @property
+    def device(self) -> torch.device:
+        return self.gate_trellis.device
 
 
 class PreparedEXL3RoutedExperts:
@@ -1491,15 +1532,611 @@ class PreparedEXL3RoutedExperts:
         return dst
 
 
+class PreparedEXL3SwiGLURoutedExperts:
+    """Prepared CUDA-graph-safe EXL3 SwiGLU routed MoE pipeline.
+
+    On ``compute_capability < (9, 0)`` with ``tokens <= 8``, dispatches to the
+    fused ``b12x`` ``exl3_small_m_moe`` SwiGLU path. Otherwise executes:
+      1. ``pack_topk_routes_by_expert`` on ``topk_ids.reshape(T*K, 1)``
+      2. ``had_r_128_expert_pre`` (gather hidden * gate_suh -> H128 -> FP16)
+      3. Gate ``W4A16GemmKernel`` (``trellis_t256``, ``mul1``, ``top_k=1``)
+      4. ``had_r_128_expert_pre`` (gather hidden * up_suh -> H128 -> FP16)
+      5. Up ``W4A16GemmKernel`` (``trellis_t256``, ``mul1``, ``top_k=1``)
+      6. ``had_r_128_expert_swiglu_bridge`` (post-gate/up H128 -> SiLU(gate) * up -> * down_suh -> pre-down H128)
+      7. Down ``W4A16GemmKernel`` (``trellis_t256``, ``mul1``, ``top_k=1``)
+      8. ``had_r_128_expert_post_reduce`` (post-down H128 * down_svh * topk_weights, summed over k -> output)
+    """
+
+    _moe_block_size = 16
+
+    def __init__(
+        self,
+        hidden: torch.Tensor,
+        weights: EXL3SwiGLURoutedExpertsWeight,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        session: PreparationSession,
+        name: str,
+        workspace: ScratchArena | torch.Tensor | None = None,
+        reserve_sms: int = 0,
+    ) -> None:
+        if hidden.ndim != 2 or output.shape != hidden.shape or hidden.shape[1] != weights.hidden_size:
+            raise ValueError(
+                f"{name}: PreparedEXL3SwiGLURoutedExperts requires matching 2D [{weights.hidden_size}] "
+                f"hidden and output tensors, got hidden={tuple(hidden.shape)} output={tuple(output.shape)}"
+            )
+        if topk_ids.ndim != 2 or topk_ids.shape[0] != hidden.shape[0] or topk_weights.shape != topk_ids.shape:
+            raise ValueError(
+                f"{name}: PreparedEXL3SwiGLURoutedExperts requires [T, K] topk_ids and topk_weights matching "
+                f"T={hidden.shape[0]}, got ids={tuple(topk_ids.shape)} weights={tuple(topk_weights.shape)}"
+            )
+        if (
+            output.device != hidden.device
+            or topk_ids.device != hidden.device
+            or topk_weights.device != hidden.device
+        ):
+            raise ValueError(f"{name}: PreparedEXL3SwiGLURoutedExperts inputs and output must share one device")
+        if topk_ids.dtype != torch.int32 or topk_weights.dtype != torch.float32:
+            raise TypeError(
+                f"{name}: PreparedEXL3SwiGLURoutedExperts requires int32 topk_ids and float32 topk_weights"
+            )
+        if (
+            weights.hidden_size <= 0
+            or weights.intermediate_size <= 0
+            or weights.hidden_size % 128
+            or weights.intermediate_size % 128
+            or weights.num_experts <= 0
+        ):
+            raise ValueError(
+                f"{name}: PreparedEXL3SwiGLURoutedExperts requires positive 128-aligned expert dimensions, "
+                f"got hidden={weights.hidden_size} intermediate={weights.intermediate_size} "
+                f"experts={weights.num_experts}"
+            )
+        if str(weights.codebook).strip().lower() != "mul1":
+            raise ValueError(
+                f"{name}: PreparedEXL3SwiGLURoutedExperts supports the mul1 codebook only, "
+                f"got {weights.codebook!r}"
+            )
+
+        self.name = name
+        self.device = hidden.device
+        self.tokens = int(hidden.shape[0])
+        self.hidden_size = int(weights.hidden_size)
+        self.intermediate_size = int(weights.intermediate_size)
+        self.num_experts = int(weights.num_experts)
+        self.top_k = int(topk_ids.shape[1])
+        self.tk = self.tokens * self.top_k
+        self.hidden_dtype = hidden.dtype
+        self.output_dtype = output.dtype
+        self.topk_ids_dtype = topk_ids.dtype
+        self.topk_weights_dtype = topk_weights.dtype
+        self.weights = weights
+        self.hidden: torch.Tensor | None = hidden
+        self.topk_ids: torch.Tensor | None = topk_ids
+        self.topk_weights: torch.Tensor | None = topk_weights
+        self.output: torch.Tensor | None = output
+        self._output_layout: tuple[tuple[int, ...], tuple[int, ...], torch.dtype] | None = None
+
+        props = torch.cuda.get_device_properties(self.device)
+        total_sms = int(props.multi_processor_count)
+        self._sms = max(1, total_sms - int(reserve_sms))
+        self._max_smem = int(getattr(props, "shared_memory_per_block_optin", 0))
+
+        state = _session_state(session)
+        self._state = state
+        self._pool = state.moe_pool(self.device, workspace)
+        self._locks = self._pool.locks
+
+        self._use_small_m = (
+            int(getattr(props, "major", 0)) < 9
+            and self.tokens <= 8
+            and self.hidden_size % 128 == 0
+            and self.intermediate_size % 128 == 0
+            and str(weights.codebook).strip().lower() == "mul1"
+            and hidden.dtype in (torch.bfloat16, torch.float16)
+            and output.dtype in (torch.bfloat16, torch.float16)
+        )
+
+        self._pre_in: torch.Tensor | None = None
+        self._gate_out: torch.Tensor | None = None
+        self._up_out: torch.Tensor | None = None
+        self._down_in: torch.Tensor | None = None
+        self._down_out: torch.Tensor | None = None
+        self._ones_w: torch.Tensor | None = None
+        self._sorted_idx: torch.Tensor | None = None
+        self._expert_ids: torch.Tensor | None = None
+        self._num_post: torch.Tensor | None = None
+        self._expert_offsets: torch.Tensor | None = None
+        self._expert_counts: torch.Tensor | None = None
+        self._small_m_partials: torch.Tensor | None = None
+        self._small_m_counters: torch.Tensor | None = None
+        self._small_m_w13 = None
+        self._small_m_w2 = None
+        self._small_m_w2_sk = 1
+        self._gate_launch = None
+        self._up_launch = None
+        self._down_launch = None
+        self._gate_grid_x = 0
+        self._up_grid_x = 0
+        self._down_grid_x = 0
+        self._dummy_i32: torch.Tensor | None = None
+        self._dummy_global: torch.Tensor | None = None
+        self._gate_b_flat: torch.Tensor | None = None
+        self._up_b_flat: torch.Tensor | None = None
+        self._down_b_flat: torch.Tensor | None = None
+
+        if self._use_small_m:
+            from b12x.moe._shared.kernels.exl3_small_m_moe import (
+                choose_moe_small_m_schedule,
+                prepare_exl3_small_m_swiglu_moe,
+            )
+
+            dev_idx = _device_index(self.device)
+            in_dtype_name = "bfloat16" if hidden.dtype == torch.bfloat16 else "float16"
+            out_dtype_name = "bfloat16" if output.dtype == torch.bfloat16 else "float16"
+            w13_wk, _w2_wk, w2_sk = choose_moe_small_m_schedule(
+                tokens=self.tokens,
+                hidden_size=self.hidden_size,
+                intermediate_size=self.intermediate_size,
+                top_k=self.top_k,
+                sms=self._sms,
+            )
+            self._small_m_w2_sk = w2_sk
+            small_m_partials_elems = self.tk * w2_sk * self.hidden_size + max(
+                4096, self.tokens * (self.hidden_size // 128)
+            )
+            self._max_m_blocks = self._pool.reserve(
+                tk=self.tk,
+                hidden=self.hidden_size,
+                inter=self.intermediate_size,
+                num_experts=self.num_experts,
+                moe_block_size=self._moe_block_size,
+                small_m_c_tmp_elems=small_m_partials_elems,
+            )
+            self._small_m_w13, self._small_m_w2 = prepare_exl3_small_m_swiglu_moe(
+                hidden_size=self.hidden_size,
+                intermediate_size=self.intermediate_size,
+                top_k=self.top_k,
+                gate_bits=weights.gate_bits,
+                up_bits=weights.up_bits,
+                down_bits=weights.down_bits,
+                in_dtype_name=in_dtype_name,
+                out_dtype_name=out_dtype_name,
+                device_ordinal=dev_idx,
+                warps_k=w13_wk,
+                split_k=w2_sk,
+            )
+            register_finalizer(session, self._finalize)
+            return
+
+        self._max_m_blocks = self._pool.reserve(
+            tk=self.tk,
+            hidden=self.hidden_size,
+            inter=self.intermediate_size,
+            num_experts=self.num_experts,
+            moe_block_size=self._moe_block_size,
+        )
+        register_finalizer(session, self._finalize)
+
+    def _prepare_w4a16(self) -> None:
+        if self._use_small_m or self._gate_launch is not None:
+            return
+        assert self._pool.c_tmp is not None
+
+        from b12x._lib.hadamard import (
+            had_r_128_expert_post_reduce,
+            had_r_128_expert_pre,
+            had_r_128_expert_swiglu_bridge,
+        )
+        from b12x.moe._shared.kernels.w4a16.kernel.execution import pack_topk_routes_by_expert
+        from b12x.moe._shared.kernels.w4a16.kernel.gemm_launch import _compile_w4a16_gemm_launch
+
+        route_slots = self._max_m_blocks * self._moe_block_size
+        common = dict(
+            size_m=self.tk,
+            num_experts=self.num_experts,
+            top_k=1,
+            mul_topk_weights=False,
+            moe_block_size=self._moe_block_size,
+            max_m_blocks=self._max_m_blocks,
+            element_dtype="fp16",
+            packed_route_indices=None,
+            route_slots=route_slots,
+            sms=self._sms,
+            max_shared_mem=self._max_smem,
+            device=self.device,
+            c_tmp=self._pool.c_tmp,
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            trellis_codebook="mul1",
+        )
+        self._gate_launch = _compile_w4a16_gemm_launch(
+            **common,
+            size_n=self.intermediate_size,
+            size_k=self.hidden_size,
+            trellis_bits=self.weights.gate_bits,
+        )
+        self._up_launch = _compile_w4a16_gemm_launch(
+            **common,
+            size_n=self.intermediate_size,
+            size_k=self.hidden_size,
+            trellis_bits=self.weights.up_bits,
+        )
+        self._down_launch = _compile_w4a16_gemm_launch(
+            **common,
+            size_n=self.hidden_size,
+            size_k=self.intermediate_size,
+            trellis_bits=self.weights.down_bits,
+        )
+        self._gate_grid_x = min(
+            self._sms * int(self._gate_launch.kernel.blocks_per_sm),
+            max(self._max_m_blocks * (self.intermediate_size // int(self._gate_launch.kernel.tile_n)), 1),
+        )
+        self._up_grid_x = min(
+            self._sms * int(self._up_launch.kernel.blocks_per_sm),
+            max(self._max_m_blocks * (self.intermediate_size // int(self._up_launch.kernel.tile_n)), 1),
+        )
+        self._down_grid_x = min(
+            self._sms * int(self._down_launch.kernel.blocks_per_sm),
+            max(self._max_m_blocks * (self.hidden_size // int(self._down_launch.kernel.tile_n)), 1),
+        )
+
+        shared = self._state.device_shared(self.device)
+        self._dummy_i32 = shared["dummy_scale"]
+        self._dummy_global = self._state.device_global_ones(self.device, self.num_experts)
+        self._gate_b_flat = self.weights.gate_trellis.view(torch.int32).reshape(-1)
+        self._up_b_flat = self.weights.up_trellis.view(torch.int32).reshape(-1)
+        self._down_b_flat = self.weights.down_trellis.view(torch.int32).reshape(-1)
+
+        assert self._pre_in is not None and self._gate_out is not None and self._up_out is not None
+        assert self._down_in is not None and self._down_out is not None
+        assert self._sorted_idx is not None and self._expert_ids is not None and self._num_post is not None
+        assert self._expert_offsets is not None and self._expert_counts is not None
+        if self.topk_ids is not None:
+            self.topk_ids.zero_()
+            warm_ids = self.topk_ids
+        else:
+            warm_ids = torch.zeros((self.tokens, self.top_k), dtype=self.topk_ids_dtype, device=self.device)
+        if self.topk_weights is not None:
+            self.topk_weights.zero_()
+            warm_w = self.topk_weights
+        else:
+            warm_w = torch.zeros((self.tokens, self.top_k), dtype=self.topk_weights_dtype, device=self.device)
+        if self.hidden is not None:
+            self.hidden.zero_()
+            warm_x = self.hidden
+        else:
+            warm_x = torch.zeros((self.tokens, self.hidden_size), dtype=self.hidden_dtype, device=self.device)
+        warm_out = (
+            self.output
+            if self.output is not None
+            else torch.empty((self.tokens, self.hidden_size), dtype=self.output_dtype, device=self.device)
+        )
+        self._pre_in.zero_()
+        self._gate_out.zero_()
+        self._up_out.zero_()
+        self._down_in.zero_()
+        self._down_out.zero_()
+        pack_topk_routes_by_expert(
+            warm_ids.reshape(self.tk, 1),
+            self._moe_block_size,
+            self.num_experts,
+            packed_route_indices=self._sorted_idx,
+            block_expert_ids=self._expert_ids,
+            packed_route_count=self._num_post,
+            expert_offsets=self._expert_offsets,
+            expert_counts=self._expert_counts,
+        )
+        had_r_128_expert_pre(warm_x, self._pre_in, self.weights.gate_suh, warm_ids)
+        had_r_128_expert_pre(warm_x, self._pre_in, self.weights.up_suh, warm_ids)
+        had_r_128_expert_swiglu_bridge(
+            self._gate_out,
+            self._up_out,
+            self.weights.gate_svh,
+            self.weights.up_svh,
+            self.weights.down_suh,
+            warm_ids,
+            self._down_in,
+        )
+        had_r_128_expert_post_reduce(self._down_out, warm_out, self.weights.down_svh, warm_ids, warm_w)
+
+    def _bind_views(self) -> None:
+        tk, h, inter = self.tk, self.hidden_size, self.intermediate_size
+        assert self._pool.c_tmp is not None
+        if self._use_small_m:
+            from b12x.moe._shared.kernels.exl3_small_m_moe import get_moe_small_m_counters
+
+            assert self._pool.w2_in is not None
+            self._down_in = self._pool.w2_in[: tk * inter].view(tk, inter)
+            self._small_m_partials = self._pool.c_tmp[: tk * self._small_m_w2_sk * h].view(
+                tk * self._small_m_w2_sk, h
+            )
+            self._small_m_counters = get_moe_small_m_counters(
+                self.device,
+                self._pool.c_tmp,
+                self.tokens * (self.hidden_size // 128),
+            )
+            return
+        slots = self._max_m_blocks * self._moe_block_size
+        assert self._pool.pre_in is not None
+        assert self._pool.w1_out is not None and self._pool.up_out is not None
+        assert self._pool.w2_in is not None and self._pool.w2_out is not None
+        assert self._pool.ones_w is not None
+        assert self._pool.packed_route_indices is not None and self._pool.block_expert_ids is not None
+        assert self._pool.packed_route_count is not None
+        assert self._pool.expert_offsets is not None and self._pool.expert_counts is not None
+        self._pre_in = self._pool.pre_in[: tk * h].view(tk, h)
+        self._gate_out = self._pool.w1_out[: tk * inter].view(tk, inter)
+        self._up_out = self._pool.up_out[: tk * inter].view(tk, inter)
+        self._down_in = self._pool.w2_in[: tk * inter].view(tk, inter)
+        self._down_out = self._pool.w2_out[: tk * h].view(tk, h)
+        self._ones_w = self._pool.ones_w[:tk].view(tk, 1)
+        self._sorted_idx = self._pool.packed_route_indices[:slots]
+        self._expert_ids = self._pool.block_expert_ids[: self._max_m_blocks]
+        self._num_post = self._pool.packed_route_count
+        self._expert_offsets = self._pool.expert_offsets[: self.num_experts + 1]
+        self._expert_counts = self._pool.expert_counts[: self.num_experts]
+
+    def _views_stale(self) -> bool:
+        if self._pool.c_tmp is None:
+            return True
+        if self._use_small_m:
+            if (
+                self._down_in is None
+                or self._pool.w2_in is None
+                or self._small_m_partials is None
+                or self._small_m_counters is None
+            ):
+                return True
+            if self._down_in.untyped_storage().data_ptr() != self._pool.w2_in.untyped_storage().data_ptr():
+                return True
+            if self._small_m_partials.untyped_storage().data_ptr() != self._pool.c_tmp.untyped_storage().data_ptr():
+                return True
+            return False
+        if self._gate_launch is None or self._up_launch is None or self._down_launch is None:
+            return True
+        pairs = (
+            (self._pre_in, self._pool.pre_in),
+            (self._gate_out, self._pool.w1_out),
+            (self._up_out, self._pool.up_out),
+            (self._down_in, self._pool.w2_in),
+            (self._down_out, self._pool.w2_out),
+            (self._ones_w, self._pool.ones_w),
+            (self._sorted_idx, self._pool.packed_route_indices),
+            (self._expert_ids, self._pool.block_expert_ids),
+            (self._num_post, self._pool.packed_route_count),
+            (self._expert_offsets, self._pool.expert_offsets),
+            (self._expert_counts, self._pool.expert_counts),
+        )
+        for view, backing in pairs:
+            if view is None or backing is None:
+                return True
+            if view.untyped_storage().data_ptr() != backing.untyped_storage().data_ptr():
+                return True
+        return False
+
+    def _finalize(self) -> None:
+        self._pool.ensure_allocated()
+        self._bind_views()
+        self._prepare_w4a16()
+
+    def functional(self, *, session: PreparationSession) -> PreparedEXL3SwiGLURoutedExperts:
+        del session
+        if self.output is not None:
+            self._output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
+            self.hidden = self.topk_ids = self.topk_weights = self.output = None
+        return self
+
+    def __call__(
+        self,
+        hidden: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        topk_weights: torch.Tensor | None = None,
+        *,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x = self.hidden if hidden is None else hidden
+        ids = self.topk_ids if topk_ids is None else topk_ids
+        wts = self.topk_weights if topk_weights is None else topk_weights
+        assert x is not None and ids is not None and wts is not None
+        if self.output is None:
+            assert self._output_layout is not None
+            shape, stride, dtype = self._output_layout
+            dst = torch.empty_strided(shape, stride, dtype=dtype, device=self.device) if output is None else output
+        else:
+            dst = self.output if output is None else output
+
+        if (
+            x.ndim != 2
+            or tuple(x.shape) != (self.tokens, self.hidden_size)
+            or x.dtype != self.hidden_dtype
+            or x.device != self.device
+        ):
+            raise ValueError(
+                f"{self.name}: PreparedEXL3SwiGLURoutedExperts expects {self.hidden_dtype} "
+                f"{(self.tokens, self.hidden_size)} hidden on {self.device}, "
+                f"got {x.dtype} {tuple(x.shape)} on {x.device}"
+            )
+        if (
+            ids.ndim != 2
+            or tuple(ids.shape) != (self.tokens, self.top_k)
+            or ids.dtype != self.topk_ids_dtype
+            or ids.device != self.device
+        ):
+            raise ValueError(
+                f"{self.name}: PreparedEXL3SwiGLURoutedExperts expects {self.topk_ids_dtype} "
+                f"{(self.tokens, self.top_k)} topk_ids on {self.device}, "
+                f"got {ids.dtype} {tuple(ids.shape)} on {ids.device}"
+            )
+        if (
+            wts.ndim != 2
+            or tuple(wts.shape) != (self.tokens, self.top_k)
+            or wts.dtype != self.topk_weights_dtype
+            or wts.device != self.device
+        ):
+            raise ValueError(
+                f"{self.name}: PreparedEXL3SwiGLURoutedExperts expects {self.topk_weights_dtype} "
+                f"{(self.tokens, self.top_k)} topk_weights on {self.device}, "
+                f"got {wts.dtype} {tuple(wts.shape)} on {wts.device}"
+            )
+        if (
+            dst.ndim != 2
+            or tuple(dst.shape) != (self.tokens, self.hidden_size)
+            or dst.dtype != self.output_dtype
+            or dst.device != self.device
+        ):
+            raise ValueError(
+                f"{self.name}: PreparedEXL3SwiGLURoutedExperts expects {self.output_dtype} "
+                f"{(self.tokens, self.hidden_size)} output on {self.device}, "
+                f"got {dst.dtype} {tuple(dst.shape)} on {dst.device}"
+            )
+
+        if self._views_stale():
+            self._finalize()
+
+        if self._use_small_m:
+            from b12x.moe._shared.kernels.exl3_small_m_moe import run_exl3_small_m_swiglu_moe
+
+            assert self._down_in is not None and self._small_m_partials is not None and self._small_m_counters is not None
+            return run_exl3_small_m_swiglu_moe(
+                hidden=x,
+                w_gate_suh=self.weights.gate_suh,
+                w_gate_trellis=self.weights.gate_trellis,
+                w_gate_svh=self.weights.gate_svh,
+                w_up_suh=self.weights.up_suh,
+                w_up_trellis=self.weights.up_trellis,
+                w_up_svh=self.weights.up_svh,
+                w_down_suh=self.weights.down_suh,
+                w_down_trellis=self.weights.down_trellis,
+                w_down_svh=self.weights.down_svh,
+                topk_ids=ids,
+                topk_weights=wts,
+                w2_in=self._down_in,
+                partials=self._small_m_partials,
+                counters=self._small_m_counters,
+                output=dst,
+                w13_compiled=self._small_m_w13,
+                w2_compiled=self._small_m_w2,
+            )
+
+        import cutlass
+        import cutlass.cute as cute
+        from b12x._lib.hadamard import (
+            had_r_128_expert_post_reduce,
+            had_r_128_expert_pre,
+            had_r_128_expert_swiglu_bridge,
+        )
+        from b12x._lib.utils.device import current_cuda_stream
+        from b12x._lib.utils.pointers import make_ptr
+        from b12x.moe._shared.kernels.w4a16.kernel.execution import pack_topk_routes_by_expert
+
+        assert self._pool.c_tmp is not None
+        assert self._gate_launch is not None and self._up_launch is not None and self._down_launch is not None
+        assert self._pre_in is not None and self._gate_out is not None and self._up_out is not None
+        assert self._down_in is not None and self._down_out is not None
+        assert self._sorted_idx is not None and self._expert_ids is not None and self._num_post is not None
+        assert self._ones_w is not None and self._expert_offsets is not None and self._expert_counts is not None
+
+        stream = current_cuda_stream()
+        pack_topk_routes_by_expert(
+            ids.reshape(self.tk, 1),
+            self._moe_block_size,
+            self.num_experts,
+            packed_route_indices=self._sorted_idx,
+            block_expert_ids=self._expert_ids,
+            packed_route_count=self._num_post,
+            expert_offsets=self._expert_offsets,
+            expert_counts=self._expert_counts,
+            stream=stream,
+        )
+        p_pre = make_ptr(cutlass.Float16, self._pre_in.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+        p_gate_out = make_ptr(cutlass.Float16, self._gate_out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+        p_up_out = make_ptr(cutlass.Float16, self._up_out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+        p_down_in = make_ptr(cutlass.Float16, self._down_in.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+        p_down_out = make_ptr(cutlass.Float16, self._down_out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+
+        had_r_128_expert_pre(x, self._pre_in, self.weights.gate_suh, ids)
+        self._gate_launch.kernel.compiled(
+            p_pre,
+            p_pre,
+            self._gate_b_flat,
+            p_gate_out,
+            self._dummy_i32,
+            self._dummy_global,
+            self._sorted_idx,
+            self._expert_ids,
+            self._num_post,
+            self._ones_w,
+            self._pool.c_tmp,
+            self._locks,
+            self._dummy_i32,
+            self.tk,
+            self._gate_grid_x,
+            stream,
+        )
+        had_r_128_expert_pre(x, self._pre_in, self.weights.up_suh, ids)
+        self._up_launch.kernel.compiled(
+            p_pre,
+            p_pre,
+            self._up_b_flat,
+            p_up_out,
+            self._dummy_i32,
+            self._dummy_global,
+            self._sorted_idx,
+            self._expert_ids,
+            self._num_post,
+            self._ones_w,
+            self._pool.c_tmp,
+            self._locks,
+            self._dummy_i32,
+            self.tk,
+            self._up_grid_x,
+            stream,
+        )
+        had_r_128_expert_swiglu_bridge(
+            self._gate_out,
+            self._up_out,
+            self.weights.gate_svh,
+            self.weights.up_svh,
+            self.weights.down_suh,
+            ids,
+            self._down_in,
+        )
+        self._down_launch.kernel.compiled(
+            p_down_in,
+            p_down_in,
+            self._down_b_flat,
+            p_down_out,
+            self._dummy_i32,
+            self._dummy_global,
+            self._sorted_idx,
+            self._expert_ids,
+            self._num_post,
+            self._ones_w,
+            self._pool.c_tmp,
+            self._locks,
+            self._dummy_i32,
+            self.tk,
+            self._down_grid_x,
+            stream,
+        )
+        had_r_128_expert_post_reduce(self._down_out, dst, self.weights.down_svh, ids, wts)
+        return dst
+
+
 __all__ = [
     "EXL3_DENSE_BITS",
     "EXL3_EXPERT_BITS",
     "EXL3_MUL1_SENTINEL",
     "EXL3EmbeddingWeight",
     "EXL3RoutedExpertsWeight",
+    "EXL3SwiGLURoutedExpertsWeight",
     "EXL3TrellisWeight",
     "PreparedEXL3Embedding",
     "PreparedEXL3RoutedExperts",
+    "PreparedEXL3SwiGLURoutedExperts",
     "TrellisProjection",
     "_exl3_bits_from_tile_i16",
     "_exl3_half_bits",

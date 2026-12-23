@@ -266,7 +266,7 @@ def test_prepared_attention_disables_overlap_and_parallel_projections_on_roce(mo
     monkeypatch.setattr(qwen_attention.paged_kv_write, "plan", lambda *a, **kw: fake_plan)
     monkeypatch.setattr(qwen_attention, "declare", lambda *a, **kw: None)
     monkeypatch.setattr(qwen_attention, "register_finalizer", lambda *a, **kw: None)
-    monkeypatch.setattr(qwen_attention, "UnquantizedProjection", lambda *a, **kw: SimpleNamespace(name=kw.get("name")))
+    monkeypatch.setattr(qwen_attention, "prepare_projection", lambda *a, **kw: SimpleNamespace(name=kw.get("name")))
     monkeypatch.setattr(qwen_attention, "ParallelProjections", FakeParallelProjections)
     monkeypatch.setattr(qsa_sharded.qsa, "Caps", lambda **kw: SimpleNamespace(**kw))
     monkeypatch.setattr(qsa_sharded.qsa, "plan", lambda *a, **kw: fake_plan)

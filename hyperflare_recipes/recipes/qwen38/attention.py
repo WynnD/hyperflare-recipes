@@ -24,7 +24,12 @@ from hyperflare_recipes.components.head_norm_rope import (
 )
 from hyperflare_recipes.components.qsa_output_gate import qsa_gate_mask
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
-from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.linear import (
+    ParallelProjections,
+    QuantizedProjection,
+    UnquantizedProjection,
+    prepare_projection,
+)
 from hyperflare_recipes.fixtures import qsa as qsa_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
@@ -37,6 +42,8 @@ from .qsa_sharded import (
     PreparedShardedQSA,
 )
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
+
+_ORIGINAL_PREPARE_PROJECTION = prepare_projection
 
 
 # b12x attends at most this many rows with its split schedule: it splits each row's selected
@@ -183,8 +190,12 @@ class QSAState:
                  page_size: int = 64, draft_tokens: int = 0, kv_heads: int = 2) -> QSAState:
         if pages <= 0 or slots <= 0:
             raise ValueError("QSA page and state capacities must be positive")
+        kv_dtype = torch.float8_e4m3fn
+        if device.type == "cuda" and torch.cuda.get_device_capability(device) < (8, 9):
+            # SM80/SM86 have no native E4M3 conversion path for the sparse QSA kernels.
+            kv_dtype = torch.bfloat16
         geometry = qsa.cache_requirements(main_page_size=page_size, position_axes=3, kv_heads=kv_heads,
-                                         max_speculative_tokens=draft_tokens, kv_dtype=torch.float8_e4m3fn)
+                                         max_speculative_tokens=draft_tokens, kv_dtype=kv_dtype)
         def zeros(shape, dtype=torch.bfloat16):
             return torch.zeros(shape, device=device, dtype=dtype)
         def invalid(shape):
@@ -523,12 +534,23 @@ class PreparedAttention:
         self.all_inputs_encoded = len(self._input_encoded_keys) == 2
 
         def projection(source, weight, output, key):
-            if isinstance(weight, torch.Tensor):
-                return UnquantizedProjection(source, weight, output, session=session, name=f"{name}.{key}")
-            return QuantizedProjection(source, weight, output, session=session,
-                                       name=f"{name}.{key}", activation_mode=dense_activation_mode,
-                                       workspace=projection_workspace,
-                                       encoded=input_encoded if key in self._input_encoded_keys else None)
+            from hyperflare_recipes.components import linear as linear_module
+
+            prepare = (
+                prepare_projection
+                if prepare_projection is not _ORIGINAL_PREPARE_PROJECTION
+                else linear_module.prepare_projection
+            )
+            return prepare(
+                source,
+                weight,
+                output,
+                session=session,
+                name=f"{name}.{key}",
+                workspace=projection_workspace,
+                activation_mode=dense_activation_mode,
+                encoded=input_encoded if key in self._input_encoded_keys else None,
+            )
 
         self.projections["qkv_proj"] = projection(source, qkv_weight, qkv_output, "qkv_proj")
         self.projections["indexer.index_qk_proj"] = projection(
