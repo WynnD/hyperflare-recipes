@@ -83,7 +83,7 @@ def test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs(monkeypat
     if recipe.speculation is None:
         pytest.skip(f"{recipe.name} does not declare learned speculation")
     name = {
-        "kimi31": "kimi3", "inkling2_mini": "inkling2", "qwen4_35b": "qwen38",
+        "kimi31": "kimi3", "inkling2_mini": "inkling2", "qwen4_35b": "qwen38", "qwen35_dense": "qwen38_dense",
     }.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{name}.bootstrap")
     world = default_world_sizes(recipe)[0]
@@ -119,13 +119,13 @@ def test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs(monkeypat
 
 def test_non_speculative_recipes_reject_mtp_flags_and_disable_mtp_only(monkeypatch, tmp_path):
     non_speculative = [recipe for recipe in recipes() if recipe.speculation is None]
-    assert "qwen35_dense" in [recipe.name for recipe in non_speculative]
+    assert "qwen35_2b" in [recipe.name for recipe in non_speculative]
     for recipe in non_speculative:
         alias = recipe.checkpoints[0].alias
         for flags in (("--include-no-mtp",), ("--no-mtp",), ("--mtp-draft-tokens", "1")):
             with pytest.raises(UsageError, match="is not supported"):
                 parse_args(["export", alias, *flags], recipes=recipes())
-        name = {"qwen35_dense": "qwen38_dense", "qwen35_08b": "qwen38_dense"}.get(recipe.name, recipe.name)
+        name = {"qwen35_2b": "qwen38_dense", "qwen35_08b": "qwen38_dense"}.get(recipe.name, recipe.name)
         bootstrap = import_module(f"hyperflare_recipes.recipes.{name}.bootstrap")
         world = default_world_sizes(recipe)[0]
         devices = tuple(replace(gpu(i, 4096), total_bytes=4096 << 30) for i in range(world))
@@ -148,7 +148,7 @@ def test_non_speculative_recipes_reject_mtp_flags_and_disable_mtp_only(monkeypat
         assert config.mtp_only is False
         assert config.speculative_widths == (1,)
         assert config.speculative_round_shapes == ()
-        match = "DFlash2 speculation requires" if recipe.name == "qwen35_dense" else None
+        match = "speculation requires" if recipe.name in ("qwen35_2b", "qwen35_08b") else None
         with pytest.raises(UsageError, match=match):
             replace(plan, parameters=replace(plan.parameters, speculation=SpeculationParameters(1, mtp_only=True)))
 
