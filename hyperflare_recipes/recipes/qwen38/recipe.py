@@ -63,6 +63,10 @@ _CSF_ESTIMATED_SCALE_SAVING_DEN = 5
 _GRAPH_BYTES = {1: 7168 << 20, 2: 8000 << 20, 4: 8576 << 20}
 # TP1 reserve reflects measured SM120 Qwen4-35B capture pool (~710 MiB); TP2/TP4 retain conservative defaults.
 _GRAPH_BYTES_QWEN4_35B = {1: 2560 << 20, 2: 5632 << 20, 4: 6144 << 20}
+# Tight graph/scratch overhead for TP1 EXL3 Qwen3.8 on 24 GiB single-GPU cards (e.g. RTX 3090).
+_EXL3_GRAPH_BYTES = 640 << 20
+# Per-layer 64-token QSA page bytes with BF16 KV cache on SM80/SM86 (64*2*256*2*2 + 16*256*2).
+_EXL3_BF16_PAGE_LAYER_BYTES = 135_168
 _MOE_DECODE_A16_INTERMEDIATE_WIDTH = 640
 _AMPERE_CAPABILITIES = ((8, 0), (8, 6))
 _PREPARATION_CAPABILITIES = (*SUPPORTED_CAPABILITIES, *_AMPERE_CAPABILITIES)
@@ -595,12 +599,32 @@ def inspect_replacement(metadata, replacement):
         estimate = estimate_qwen38_exl3_bytes(
             metadata, raw_config=raw, stream_embed=False, vision_on_cpu=True
         )
+        exl3_ranks = MappingProxyType({
+            1: RankCosts(
+                state_row_bytes=122_014_720,
+                page_bytes=(_TARGET_PAGE_LAYERS + 1) * _EXL3_BF16_PAGE_LAYER_BYTES,
+                graph_bytes=_EXL3_GRAPH_BYTES,
+                vision_bytes=0,
+                vision_slot_bytes=0,
+            ),
+        })
+        exl3_plain_ranks = MappingProxyType({
+            1: RankCosts(
+                state_row_bytes=116_505_344,
+                page_bytes=_TARGET_PAGE_LAYERS * _EXL3_BF16_PAGE_LAYER_BYTES,
+                graph_bytes=_EXL3_GRAPH_BYTES,
+                vision_bytes=0,
+                vision_slot_bytes=0,
+            ),
+        })
         values.update(
             stored_bytes=estimate.total_stored_bytes,
-            device_bytes=estimate.backbone_bytes + estimate.embed_bytes,
+            device_bytes=estimate.backbone_bytes + estimate.embed_bytes + estimate.draft_bytes,
             draft_bytes=estimate.draft_bytes,
             expansion_bytes=0,
             scale_compressed_device_bytes=MappingProxyType({}),
+            ranks=exl3_ranks,
+            plain_ranks=exl3_plain_ranks,
         )
         return Qwen38Checkpoint(
             **values,

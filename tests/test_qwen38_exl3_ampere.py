@@ -551,3 +551,58 @@ def test_prepared_gdn_dispatches_exl3_and_grouped_weights(monkeypatch: pytest.Mo
     assert captured[0][0] is qkvz
     assert captured[1][0] is ba
     assert captured[2][0] is trellis
+
+
+def test_exl3_qwen38_plans_on_single_24gib_rtx_3090(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from ignition.planning import Gpu, plan
+    from hyperflare_recipes.recipes.qwen38.recipe import RECIPE, inspect_replacement
+
+    cfg = {
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "model_type": "qwen4_exp",
+        "text_config": {
+            "max_position_embeddings": 262144,
+            "rope_parameters": {
+                "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10],
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 10000000,
+                "rope_type": "default",
+            },
+        },
+        "vision_config": {"depth": 27},
+        "quantization_config": {"quant_method": "exl3", "codebook": "mul1", "bits": 1.29},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    # Metadata-only index representing a ~21.0 GiB backbone + 0.5 GiB MTP + 0.35 GiB vision EXL3 checkpoint
+    index = {
+        "metadata": {"total_size": 21_500_000_000 + 350_000_000 + 500_000_000},
+        "weight_map": {
+            "model.language_model.embed_tokens.trellis": "model-00001-of-00001.safetensors",
+            "mtp.layers.0.mlp.experts.0.gate_proj.trellis": "model-00001-of-00001.safetensors",
+        },
+    }
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    ckpt = inspect_replacement(tmp_path, RECIPE.checkpoints[0])
+    assert ckpt is not None and ckpt.is_exl3
+    assert ckpt.plain_ranks is not None and 1 in ckpt.plain_ranks
+    gpu = Gpu(
+        index=0,
+        uuid="GPU-0",
+        name="NVIDIA GeForce RTX 3090",
+        total_bytes=24 * (1024**3),
+        free_bytes=int(23.5 * (1024**3)),
+        capability=(8, 6),
+    )
+    params = replace(
+        RECIPE.parameters,
+        max_concurrency=2,
+        prefill_chunk=1024,
+        speculation=None,
+        vision=replace(RECIPE.parameters.vision, language_model_only=True, image_concurrency=None),
+    )
+    planned = plan(RECIPE, checkpoint=ckpt, gpus=(gpu,), parameters=params)
+    assert planned.world_size == 1
+    assert planned.image_concurrency == 0
+    assert planned.pages >= 512
