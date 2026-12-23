@@ -214,9 +214,9 @@ class PreparationConfig(BasePreparationConfig):
         if self.draft_head_quantization not in (None, "mxfp8", "nvfp4"):
             raise ValueError("draft head quantization must be mxfp8 or nvfp4")
         if self.draft_head_quantization is not None and not self.mtp:
-            raise ValueError("draft head quantization requires DFlash2")
+            raise ValueError("draft head quantization requires DFlash or DFlash2")
         if self.mtp and self.draft_snapshot is None:
-            raise ValueError("Qwen DFlash2 preparation requires a draft checkpoint")
+            raise ValueError("Qwen DFlash/DFlash2 preparation requires a draft checkpoint")
         parallel_speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity,
             self.speculative_graph_budget or 64, fixed_width=self.speculative_fixed_width)
         if self.speculative_fixed_width is not None and self.speculative_fixed_width not in self.speculative_widths:
@@ -328,7 +328,7 @@ _weight_aliases = _declared_weight_aliases
 
 
 def _resolve_sampling_defaults(config: PreparationConfig, model_config) -> dict:
-    """Resolve explicit sampling defaults or match canonical 27B/0.8B geometry fail-closed."""
+    """Resolve explicit sampling defaults or match canonical 27B/9B/4B/2B/0.8B geometry fail-closed."""
     if config.sampling_defaults is not None:
         if isinstance(config.sampling_defaults, SamplingDefaults):
             return config.sampling_defaults.as_dict()
@@ -367,7 +367,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         manifest = inspect_indexed_checkpoint(snapshot)
         validate_max_position_embeddings(snapshot, config.context, recipe="Qwen3.8 Dense")
         if config.mtp:
-            validate_max_position_embeddings(draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
+            validate_max_position_embeddings(draft_snapshot, config.context, recipe="Qwen Dense Draft")
         draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
                          if config.mtp else [])
     with core_storage.transient():

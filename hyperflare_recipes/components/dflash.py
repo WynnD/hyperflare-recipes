@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Captured DFlash (DFlashDraftModel) geometry, weights, context projection, and block proposals."""
+"""Captured full-attention DFlash (DFlashDraftModel) geometry, weights, context projection, and block proposals."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from hyperflare_recipes.components.dflash2 import (
     _rotary,
 )
 from hyperflare_recipes.components.dflash2_geometry import DraftAttentionGeometry, _matches
+from hyperflare_recipes.components.dflash2_preparation import ParallelDraftPreparation
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.grouped_convolution import can_qwen3_rmsnorm, qwen3_rmsnorm
 from hyperflare_recipes.components.head_norm_rope import (
@@ -36,7 +37,6 @@ from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.mlp import PreparedMLP
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.paged_batch import rotary_positions
-from hyperflare_recipes.components.speculation import SpeculativeRngState
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
@@ -44,10 +44,9 @@ from hyperflare_recipes.components.weights import (
     MLPWeights,
     quantize_bf16_linear_as_mxfp8,
 )
-from hyperflare_recipes.components.window_staging import PreparedWindowStaging
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.examples import declaration_tensor
-from ignition.preparation.persistent import persistent_cat, persistent_copy
+from ignition.preparation.persistent import persistent_cat
 from ignition.preparation.rebuild_manifest import weight_container
 
 if TYPE_CHECKING:
@@ -67,7 +66,7 @@ def _resolve_block_size(text: dict, options: dict) -> int:
 
 @dataclass(frozen=True)
 class DFlashConfig:
-    """Validated DFlashDraftModel geometry and its target feature contract."""
+    """Validated full-attention DFlashDraftModel geometry and its target feature contract."""
 
     text: dict
 
@@ -131,18 +130,14 @@ class DFlashConfig:
         use_sliding_window = text.get("use_sliding_window", False)
         if type(use_sliding_window) is not bool:
             raise ValueError("DFlash use_sliding_window must be a boolean")
+        if use_sliding_window:
+            raise ValueError("DFlash sliding-window draft is not supported")
         sliding_window = text.get("sliding_window")
         num_layers = text["num_hidden_layers"]
-        if use_sliding_window:
-            if type(sliding_window) is not int or sliding_window <= 0:
-                raise ValueError("DFlash sliding-window draft requires a positive sliding_window")
-            if text.get("layer_types") != ["sliding_attention"] * num_layers:
-                raise ValueError("DFlash sliding-window draft requires sliding_attention in every layer")
-        else:
-            if sliding_window is not None:
-                raise ValueError("DFlash full-attention draft must not set sliding_window")
-            if text.get("layer_types") != ["full_attention"] * num_layers:
-                raise ValueError("DFlash full-attention draft requires full_attention in every layer")
+        if sliding_window is not None:
+            raise ValueError("DFlash full-attention draft must not set sliding_window")
+        if text.get("layer_types") != ["full_attention"] * num_layers:
+            raise ValueError("DFlash full-attention draft requires full_attention in every layer")
         rope = text.get("rope_parameters", {})
         if (
             not isinstance(rope, dict)
@@ -167,9 +162,7 @@ class DFlashConfig:
             )
         ):
             raise ValueError("DFlash draft does not match the target model")
-        block_size = _resolve_block_size(text, options)
-        if use_sliding_window and block_size > sliding_window:
-            raise ValueError("DFlash block_size must not exceed sliding_window")
+        _resolve_block_size(text, options)
         taps = options.get("target_layer_ids", [])
         if (
             not taps
@@ -198,7 +191,7 @@ class DFlashConfig:
 
     @property
     def is_full_attention(self) -> bool:
-        return self.attention.window is None
+        return True
 
     @property
     def layers(self) -> int:
@@ -223,7 +216,6 @@ class DFlashConfig:
     @property
     def attention(self) -> DraftAttentionGeometry:
         c = self.text
-        window = c["sliding_window"] if c.get("use_sliding_window", False) else None
         return DraftAttentionGeometry(
             c["num_attention_heads"],
             c["num_key_value_heads"],
@@ -231,7 +223,7 @@ class DFlashConfig:
             c["head_dim"],
             c["head_dim"],
             c["rope_parameters"]["rope_theta"],
-            window,
+            None,
         )
 
     def validate_context(self, context: int) -> None:
@@ -396,7 +388,7 @@ def stage_paged_tail(
     rows, page_tokens = m.starts.numel(), history.shape[1]
     offsets = torch.arange(tail_pages * page_tokens, device=values.device)[None]
     prefix = m.starts.remainder(page_tokens)[:, None]
-    columns = (m.starts // page_tokens).clamp(max=m.page_table.shape[1] - 1)
+    columns = (m.starts // page_tokens).clamp(0, m.page_table.shape[1] - 1)
     requests = torch.arange(rows, device=values.device)
     source_pages = m.page_table[requests, columns].long().clamp_min(0)
     previous = history[source_pages[:, None], offsets.remainder(page_tokens)]
@@ -412,7 +404,7 @@ def stage_paged_tail(
 
 
 class PreparedDFlashContext:
-    """Project accepted target features once into each DFlash layer's paged or circular KV cache."""
+    """Project accepted target features once into each DFlash layer's paged KV cache."""
 
     def __init__(
         self,
@@ -426,23 +418,13 @@ class PreparedDFlashContext:
         workspace,
         runtime,
         coordinator,
-        compact_prefill: bool = False,
         page_tokens: int = PAGE_TOKENS,
         examples=None,
     ):
+        del metadata
         c, a = weights.config.draft, weights.config.draft.attention
-        self.window = a.window
         self.page_tokens = page_tokens
         tokens, hidden = auxiliary.shape[0], c.text["hidden_size"]
-        compact = (
-            compact_prefill
-            and self.window is not None
-            and metadata.starts.numel() == 1
-            and metadata.positions.numel() > self.window
-        )
-        if compact and tokens != self.window:
-            raise ValueError("compact prefill context requires one retained window of auxiliary rows")
-        self.compact = compact
         _, kv_heads = a.local(weights.shard)
         self.kv_heads, self.key_dim, self.value_dim = kv_heads, a.key_dim, a.value_dim
         self.inverse = _inverse(a, auxiliary.device)
@@ -519,11 +501,7 @@ class PreparedDFlashContext:
                 auxiliary.device,
             )
             slots = torch.full((tokens,), -1, dtype=torch.int64, device=auxiliary.device)
-            if self.window is None:
-                key_cache, value_cache = pool.draft_attention(index, weights.config)
-            else:
-                key_cache = pool.reserved_region(f"draft{index}.key")
-                value_cache = pool.reserved_region(f"draft{index}.value")
+            key_cache, value_cache = pool.draft_attention(index, weights.config)
             writer = PreparedPagedKVWriter(
                 key,
                 value,
@@ -541,42 +519,21 @@ class PreparedDFlashContext:
 
     def __call__(self, auxiliary: torch.Tensor, counts: torch.Tensor, metadata) -> None:
         m = metadata
-        if self.window is None:
-            positions = m.positions
-            offset = positions - m.starts[m.requests]
-            count = counts[m.requests]
-            valid = (positions >= 0) & (offset >= 0) & (offset < count)
-            columns = positions.clamp_min(0) // self.page_tokens
-            page = m.token_page_table.gather(
-                1, columns.clamp(max=m.token_page_table.shape[1] - 1)[:, None]
-            ).squeeze(1)
-            valid = valid & (page >= 0) & (columns < m.token_page_table.shape[1])
-            slots = torch.where(
-                valid,
-                page.long() * self.page_tokens + positions.remainder(self.page_tokens),
-                -1,
-            )
-            rope = rotary_positions(m)
-        else:
-            if not self.compact:
-                positions = m.positions
-                offset = positions - m.starts[m.requests]
-                count = counts[m.requests]
-                valid = (positions >= 0) & (offset >= 0) & (offset < count)
-                valid &= offset >= (count - self.window).clamp_min(0)
-                states = m.state_rows[m.requests]
-                indices = None
-            else:
-                count = counts[0].long()
-                kept = count.clamp(max=self.window)
-                offsets = torch.arange(auxiliary.shape[0], device=auxiliary.device)
-                indices = (m.query_start_loc[0] + count - kept + offsets).clamp(0, m.positions.numel() - 1)
-                positions = m.positions[indices]
-                valid = (offsets < kept) & (positions >= 0)
-                states = m.state_rows[0]
-            axes = rotary_positions(m)
-            rope = positions if axes is m.positions else (axes[indices] if self.compact else axes)
-            slots = torch.where(valid, states * self.window + positions.remainder(self.window), -1)
+        positions = m.positions
+        offset = positions - m.starts[m.requests]
+        count = counts[m.requests]
+        valid = (positions >= 0) & (offset >= 0) & (offset < count)
+        columns = positions.clamp_min(0) // self.page_tokens
+        page = m.token_page_table.gather(
+            1, columns.clamp(max=m.token_page_table.shape[1] - 1)[:, None]
+        ).squeeze(1)
+        valid = valid & (page >= 0) & (columns < m.token_page_table.shape[1])
+        slots = torch.where(
+            valid,
+            page.long() * self.page_tokens + positions.remainder(self.page_tokens),
+            -1,
+        )
+        rope = rotary_positions(m)
         gathered = self.gather(self.project(auxiliary))
         if isinstance(self.norm, Qwen3RMSNorm) and can_qwen3_rmsnorm(gathered, self.norm.weight):
             projected = qwen3_rmsnorm(gathered, self.norm.weight, self.norm.variance_epsilon)
@@ -603,7 +560,6 @@ class DFlashScratch:
     local_vocabulary_size: int
     vocabulary_size: int
     block_size: int
-    window: int | None
 
     @classmethod
     def allocate(cls, config: DFlashConfig, shard, tokens: int, device=None, *, block_size=None) -> DFlashScratch:
@@ -611,7 +567,7 @@ class DFlashScratch:
         block_size = config.block_size if block_size is None else block_size
         if tokens <= 0 or tokens % block_size:
             raise ValueError("DFlash scratch requires complete proposal blocks")
-        c, a = config.text, config.attention
+        c = config.text
         vocab_width = ((c["vocab_size"] + shard.world_size - 1) // shard.world_size + 63) // 64 * 64
         return cls(
             tokens,
@@ -620,7 +576,6 @@ class DFlashScratch:
             vocab_width,
             c["vocab_size"],
             block_size,
-            a.window,
         )
 
     def rows(self, tokens: int, samples: int) -> DFlashScratch:
@@ -633,7 +588,6 @@ class DFlashScratch:
             self.local_vocabulary_size,
             self.vocabulary_size,
             self.block_size,
-            self.window,
         )
 
     @property
@@ -644,23 +598,28 @@ class DFlashScratch:
         return ()
 
 
-def _dflash_templates(config: DFlashConfig, shard, scratch: DFlashScratch, device, *, page_tokens: int, examples=None):
+def _dflash_templates(
+    config: DFlashConfig,
+    shard,
+    scratch: DFlashScratch,
+    device,
+    *,
+    page_tokens: int,
+    kv_dtype: torch.dtype = torch.float8_e4m3fn,
+    examples=None,
+):
     attention, text = config.attention, config.text
     tokens, hidden, block = scratch.tokens, scratch.hidden_size, scratch.block_size
     heads, kv_heads = attention.local(shard)
     rows = tokens // block
+    tail_pages = (page_tokens - 1 + block + page_tokens - 1) // page_tokens
 
     def empty(role: str, shape: tuple[int, ...], dtype=torch.bfloat16) -> torch.Tensor:
         return declaration_tensor(examples, "dflash.draft." + role, shape, dtype, device)
 
-    window_key = window_value = None
-    if attention.window is not None:
-        pages = rows * ((attention.window + block + page_tokens - 1) // page_tokens)
-        window_key = empty("window_key", (pages, page_tokens, kv_heads, attention.key_dim), torch.float8_e4m3fn)
-        window_value = empty("window_value", (pages, page_tokens, kv_heads, attention.value_dim), torch.float8_e4m3fn)
-
     return SimpleNamespace(
         block_size=block,
+        tail_pages=tail_pages,
         local_embedding=empty("local_embedding", (tokens, scratch.local_hidden_size)),
         embedding=empty("embedding", (tokens, hidden)),
         normalized=empty("normalized", (tokens, hidden)),
@@ -671,11 +630,11 @@ def _dflash_templates(config: DFlashConfig, shard, scratch: DFlashScratch, devic
         query=empty("query", (tokens, heads, attention.key_dim)),
         key=empty("key", (tokens, kv_heads, attention.key_dim)),
         value=empty("value", (tokens, kv_heads, attention.value_dim)),
+        tail_key=empty("tail_key", (rows * tail_pages, page_tokens, kv_heads, attention.key_dim), kv_dtype),
+        tail_value=empty("tail_value", (rows * tail_pages, page_tokens, kv_heads, attention.value_dim), kv_dtype),
         attended=empty("attended", (tokens, heads, attention.value_dim)),
         partial=empty("partial", (tokens, hidden)),
         output=empty("output", (tokens, hidden)),
-        window_key=window_key,
-        window_value=window_value,
         mlp=SimpleNamespace(
             gate_up=empty("mlp.gate_up", (tokens, 2 * text["intermediate_size"] // shard.world_size)),
             intermediate=empty("mlp.intermediate", (tokens, text["intermediate_size"] // shard.world_size)),
@@ -688,7 +647,7 @@ def _dflash_templates(config: DFlashConfig, shard, scratch: DFlashScratch, devic
 
 
 class DFlashAttention:
-    """GQA over accepted target context (full paged or sliding ring) plus a parallel proposal block."""
+    """Full-attention GQA over paged target context plus a parallel proposal block."""
 
     def __init__(
         self,
@@ -708,9 +667,9 @@ class DFlashAttention:
         workspace,
         page_tokens: int = PAGE_TOKENS,
         inverse=None,
+        examples=None,
     ):
         a = config.attention
-        self.window = a.window
         self.block_size = scratch.block_size
         self.page_tokens = page_tokens
         self.qkv = prepare_projection(
@@ -726,87 +685,55 @@ class DFlashAttention:
         self.k_norm = _norm(weights.key_norm, config.text["rms_norm_eps"])
         self.inverse = _inverse(a, source.device) if inverse is None else inverse
         rows = metadata.lengths.numel()
-        if self.window is None:
-            self.key_cache, self.value_cache = pool.draft_attention(index, model_config)
-            self.tail_pages = (page_tokens - 1 + self.block_size + page_tokens - 1) // page_tokens
-            tail_shape = (rows * self.tail_pages, page_tokens, *scratch.key.shape[1:])
-            tail_key = torch.empty(tail_shape, dtype=self.key_cache.dtype, device=source.device)
-            tail_value = torch.empty(tail_shape, dtype=self.value_cache.dtype, device=source.device)
-            tuning_pages = int(pool.memory_capacity[1].item()) if hasattr(pool, "memory_capacity") else None
-            self.staging = None
-            self.pages = None
-            self.attention = PreparedPagedAttention(
-                scratch.query,
-                self.key_cache,
-                self.value_cache,
-                metadata.page_table,
-                metadata.lengths,
-                metadata.query_start_loc,
-                scratch.attended,
-                mode="verify",
-                width=self.block_size,
-                window=-1,
-                causal=bool(getattr(config, "is_causal", False)),
-                tail_key=tail_key,
-                tail_value=tail_value,
-                tuning_page_count=tuning_pages,
-                session=session,
-                workspace=workspace,
-                name=name + ".attention",
-                caller_owned_placeholders=True,
-            ).functional(
-                session=session,
-                page_table=None,
-                cache_seqlens=None,
-                cu_seqlens_q=None,
-                tail_key=None,
-                tail_value=None,
-            )
+        self.key_cache, self.value_cache = pool.draft_attention(index, model_config)
+        self.tail_pages = (page_tokens - 1 + self.block_size + page_tokens - 1) // page_tokens
+        key_tail_shape = (rows * self.tail_pages, page_tokens, *scratch.key.shape[1:])
+        value_tail_shape = (rows * self.tail_pages, page_tokens, *scratch.value.shape[1:])
+        if (
+            getattr(scratch, "tail_key", None) is not None
+            and tuple(scratch.tail_key.shape) == key_tail_shape
+            and scratch.tail_key.dtype == self.key_cache.dtype
+            and getattr(scratch, "tail_value", None) is not None
+            and tuple(scratch.tail_value.shape) == value_tail_shape
+            and scratch.tail_value.dtype == self.value_cache.dtype
+        ):
+            tail_key = scratch.tail_key
+            tail_value = scratch.tail_value
         else:
-            self.key_cache = pool.reserved_region(f"draft{index}.key")
-            self.value_cache = pool.reserved_region(f"draft{index}.value")
-            self.tail_pages = 0
-            count = (self.window + self.block_size + page_tokens - 1) // page_tokens
-            staged_key = scratch.window_key[: rows * count]
-            staged_value = scratch.window_value[: rows * count]
-            self.staging = PreparedWindowStaging(
-                self.key_cache,
-                self.value_cache,
-                scratch.key,
-                scratch.value,
-                staged_key,
-                staged_value,
-                metadata,
-                zero_pad=False,
-                session=session,
-                name=name + ".staging",
-            ).functional(session=session)
-            self.pages = persistent_copy(
-                torch.arange(rows * count, device=source.device, dtype=torch.int32).view(rows, count)
+            tail_key = declaration_tensor(
+                examples, "dflash.draft.tail_key", key_tail_shape, self.key_cache.dtype, source.device
             )
-            self.attention = PreparedPagedAttention(
-                scratch.query,
-                staged_key,
-                staged_value,
-                self.pages,
-                metadata.lengths,
-                metadata.query_start_loc,
-                scratch.attended,
-                mode="verify",
-                width=self.block_size,
-                window=self.window - 1,
-                causal=bool(getattr(config, "is_causal", False)),
-                session=session,
-                workspace=workspace,
-                name=name + ".attention",
-                caller_owned_placeholders=True,
-            ).functional(
-                session=session,
-                k_cache=None,
-                v_cache=None,
-                cache_seqlens=None,
-                cu_seqlens_q=None,
+            tail_value = declaration_tensor(
+                examples, "dflash.draft.tail_value", value_tail_shape, self.value_cache.dtype, source.device
             )
+        tuning_pages = int(pool.memory_capacity[1].item()) if hasattr(pool, "memory_capacity") else None
+        self.attention = PreparedPagedAttention(
+            scratch.query,
+            self.key_cache,
+            self.value_cache,
+            metadata.page_table,
+            metadata.lengths,
+            metadata.query_start_loc,
+            scratch.attended,
+            mode="verify",
+            width=self.block_size,
+            window=-1,
+            causal=bool(getattr(config, "is_causal", False)),
+            tail_key=tail_key,
+            tail_value=tail_value,
+            tuning_page_count=tuning_pages,
+            session=session,
+            workspace=workspace,
+            name=name + ".attention",
+            caller_owned_placeholders=True,
+        ).functional(
+            session=session,
+            page_table=None,
+            cache_seqlens=None,
+            cu_seqlens_q=None,
+            tail_key=None,
+            tail_value=None,
+        )
         self.output = prepare_projection(
             scratch.attended.flatten(1),
             weights.output,
@@ -889,33 +816,22 @@ class DFlashAttention:
     def __call__(self, source: torch.Tensor, metadata, *, rotary_cos_sin=None) -> torch.Tensor:
         m = metadata
         query, key, value = self.project(source, m, rotary_cos_sin=rotary_cos_sin)
-        if self.window is None:
-            tail_key = stage_paged_tail(self.key_cache, key, m, self.tail_pages)
-            tail_value = stage_paged_tail(self.value_cache, value, m, self.tail_pages)
-            lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
-            attended = self.attention(
-                query,
-                page_table=m.page_table,
-                cache_seqlens=lengths,
-                cu_seqlens_q=m.query_start_loc,
-                tail_key=tail_key,
-                tail_value=tail_value,
-            )
-        else:
-            staged_key, staged_value = self.staging(key, value, metadata=m)
-            lengths = torch.where(m.lengths > 0, m.starts.clamp(max=self.window) + m.lengths, 0).int()
-            attended = self.attention(
-                query,
-                k_cache=staged_key,
-                v_cache=staged_value,
-                cache_seqlens=lengths,
-                cu_seqlens_q=m.query_start_loc,
-            )
+        tail_key = stage_paged_tail(self.key_cache, key, m, self.tail_pages)
+        tail_value = stage_paged_tail(self.value_cache, value, m, self.tail_pages)
+        lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
+        attended = self.attention(
+            query,
+            page_table=m.page_table,
+            cache_seqlens=lengths,
+            cu_seqlens_q=m.query_start_loc,
+            tail_key=tail_key,
+            tail_value=tail_value,
+        )
         return self.reduce(self.output(attended.flatten(1)))
 
 
 class PreparedDFlashDraft:
-    """Captured parallel block proposal forward for a DFlashDraftModel without conv or selector."""
+    """Captured parallel block proposal forward for a full-attention DFlashDraftModel."""
 
     selector = None
     shortlist_output = False
@@ -975,7 +891,16 @@ class PreparedDFlashDraft:
         self.local_logit_dtype = torch.bfloat16
         self.local_logit_shape = (head_rows, scratch.local_vocabulary_size)
         c = weights.config.draft
-        s = _dflash_templates(c, weights.shard, scratch, embedding.device, page_tokens=page_tokens, examples=examples)
+        kv_dtype = pool.draft_attention(0, weights.config)[0].dtype if weights.draft.layers else torch.float8_e4m3fn
+        s = _dflash_templates(
+            c,
+            weights.shard,
+            scratch,
+            embedding.device,
+            page_tokens=page_tokens,
+            kv_dtype=kv_dtype,
+            examples=examples,
+        )
         self.embedding = PreparedShardedEmbedding(
             embedding,
             metadata.token_ids,
@@ -1007,6 +932,7 @@ class PreparedDFlashDraft:
                 workspace=workspace,
                 page_tokens=page_tokens,
                 inverse=self.shared_inverse,
+                examples=examples,
             )
             mlp_mode = (
                 "a16"
@@ -1121,123 +1047,62 @@ class PreparedDFlashDraft:
         return ()
 
 
-class DFlashPreparation:
+def configure_dflash_draft(
+    *,
+    examples,
+    weights,
+    pool,
+    requests,
+    decoder,
+    embedding,
+    head,
+    page_tokens,
+    block_size,
+    coordinator,
+    gather_runtime,
+    valid_vocabulary,
+    head_activation_mode,
+    **_unused,
+):
+    """Build full-attention DFlash forward factories and scratch."""
+    forwards = SimpleNamespace(
+        decoder=decoder,
+        context=partial(
+            PreparedDFlashContext,
+            runtime=gather_runtime,
+            coordinator=coordinator,
+            page_tokens=page_tokens,
+            examples=examples,
+        ),
+        draft=partial(
+            PreparedDFlashDraft,
+            embedding=embedding,
+            head=head,
+            valid_vocabulary=valid_vocabulary,
+            embedding_runtime=gather_runtime,
+            page_tokens=page_tokens,
+            examples=examples,
+            head_activation_mode=head_activation_mode,
+        ),
+        markov=None,
+    )
+    draft_scratch = DFlashScratch.allocate(
+        weights.config.draft,
+        weights.shard,
+        requests.capacity * block_size,
+        pool.backing.device,
+        block_size=block_size,
+    )
+    return forwards, draft_scratch
+
+
+class DFlashPreparation(ParallelDraftPreparation):
     """Shared DFlashDraftModel owners for captured target-verification rounds."""
 
-    def __init__(
-        self,
-        weights,
-        pool,
-        requests,
-        inputs,
-        scratch,
-        *,
-        decoder,
-        embedding,
-        head,
-        page_tokens: int,
-        completion,
-        frame,
-        sequence,
-        session,
-        workspace,
-        verification_width: int = 16,
-        study_width: int | None = None,
-        runtime=None,
-        vocabulary_runtime=None,
-        coordinator=None,
-        block_size: int | None = None,
-        gather_runtime=None,
-        examples=None,
-        result_runtime=None,
-        block_proposal_broadcast: bool = False,
-        valid_vocabulary: int | None = None,
-        head_activation_mode: str = "a16",
-    ):
-        width = verification_width if study_width is None else study_width
-        if type(width) is not int or not 1 <= width <= 16:
-            raise ValueError("DFlash verification capacity must be an integer in [1,16]")
-        self.study_width, self.page_tokens = study_width, page_tokens
-        self.examples = {} if examples is None else examples
-        self.weights, self.tables, self.pool = weights, None, pool
-        self.requests, self.inputs, self.scratch = requests, inputs, scratch
-        self.completion, self.frame, self.sequence = completion, frame, sequence
-        self.session, self.workspace = session, workspace
-        self.collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator)
-        self.gather_runtime = gather_runtime
-        self.result_runtime = result_runtime
-        self.block_proposal_broadcast = block_proposal_broadcast
-        self.vocabulary_top_k = None
-        self.target_topk_runtime = None
-        self.logprob_runtime = None
-        self.markov_runtime = None
-        self.owners = []
-        self.forwards = SimpleNamespace(
-            decoder=decoder,
-            context=partial(
-                PreparedDFlashContext,
-                runtime=gather_runtime,
-                coordinator=coordinator,
-                page_tokens=page_tokens,
-                examples=self.examples,
-            ),
-            draft=partial(
-                PreparedDFlashDraft,
-                embedding=embedding,
-                head=head,
-                valid_vocabulary=valid_vocabulary,
-                embedding_runtime=gather_runtime,
-                page_tokens=page_tokens,
-                examples=self.examples,
-                head_activation_mode=head_activation_mode,
-            ),
-            markov=None,
-        )
-        self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)
-        self.generation, self.offset = torch.zeros_like(requests.generation), torch.zeros_like(requests.generation)
-        block_size = width if block_size is None else block_size
-        if type(block_size) is not int or not width <= block_size <= 16:
-            raise ValueError("DFlash proposal block must cover the verification width through sixteen tokens")
-        window = weights.config.draft.attention.window
-        if window is not None and block_size > window:
-            raise ValueError("DFlash proposal block must not exceed the draft sliding window")
-        self.block_size, self.logit_offset = block_size, 1
-        self.draft_scratch = DFlashScratch.allocate(
-            weights.config.draft,
-            weights.shard,
-            requests.capacity * block_size,
-            pool.backing.device,
-            block_size=block_size,
-        )
+    _label = "DFlash"
 
-    def round(self, batch: int, width: int, name: str, *, target_token_capacity=None):
-        from .parallel_draft import PreparedParallelDraftRound
+    def __init__(self, *args, verification_width: int = 16, **kwargs):
+        super().__init__(*args, verification_width=verification_width, **kwargs)
 
-        operation = PreparedParallelDraftRound(
-            self,
-            batch,
-            width,
-            name,
-            target_token_capacity=target_token_capacity,
-            forwards=self.forwards,
-        )
-        operation.prepare()
-        self.owners.append(operation)
-        return operation
-
-    def release_examples(self):
-        self.scratch = self.draft_scratch = None
-        if self.examples is not None:
-            self.examples.clear()
-        self.examples = None
-
-    def __copy__(self):
-        clone = object.__new__(type(self))
-        clone.__dict__.update(self.__dict__)
-        return clone
-
-    def __getstate__(self):
-        state = dict(self.__dict__)
-        state["owners"] = []
-        state["forwards"] = None
-        return state
+    def _configure_draft(self, **kwargs):
+        return configure_dflash_draft(examples=self.examples, **kwargs)

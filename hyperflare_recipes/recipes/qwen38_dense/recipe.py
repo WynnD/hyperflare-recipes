@@ -112,9 +112,8 @@ VISION_BYTES_9B = VISION_TOWER_BYTES_9B + VISION_INPUT_BYTES
 
 _GRAPH_BYTES = 4 << 30
 _DRAFT_BYTES_27B = 3_953_666_560
-# BF16 tensor payload plus stacked context_kv for pinned MMFlash DFlashDraftModel checkpoints.
+# BF16 tensor payload plus stacked context_kv for the pinned Qwen3.5-9B MMFlash DFlashDraftModel checkpoint.
 _DRAFT_BYTES_9B = 2_181_138_944
-_DRAFT_BYTES_4B = 1_127_283_200
 # Five DFlash2 layers each store key and value FP8 KV rings of [2048, 8, 128].
 _DRAFT_CONTEXT_REGION_BYTES_27B = (2048 * 8 * 128,) * 10
 # Five full-attention MMFlash draft layers each store paged FP8 KV of [128, 8, 128] per page.
@@ -130,11 +129,6 @@ _4B_RANKS = MappingProxyType({1: RankCosts(
     53_613_824, 2_097_152, _GRAPH_BYTES,
     vision_bytes=VISION_BYTES_4B, vision_slot_bytes=VISION_SLOT_BYTES_4B,
     image_state_row_bytes=53_614_080,
-)})
-_4B_MTP_RANKS = MappingProxyType({1: RankCosts(
-    60_822_784, 2_097_152 + _MMFLASH_PAGE_BYTES, _GRAPH_BYTES,
-    vision_bytes=VISION_BYTES_4B, vision_slot_bytes=VISION_SLOT_BYTES_4B,
-    image_state_row_bytes=60_823_040,
 )})
 _9B_RANKS = MappingProxyType({1: RankCosts(
     53_616_896, 2_097_152, _GRAPH_BYTES,
@@ -159,7 +153,7 @@ def _expected_speculation_method(context: ParameterContext | None) -> str | None
         return None
     if context.checkpoint.draft_bytes == _DRAFT_BYTES_27B:
         return "dflash2"
-    if context.checkpoint.draft_bytes in (_DRAFT_BYTES_4B, _DRAFT_BYTES_9B):
+    if context.checkpoint.draft_bytes == _DRAFT_BYTES_9B:
         return "dflash"
     return None
 
@@ -183,11 +177,65 @@ def _dflash2_compatible(config) -> bool:
 
 
 def _dflash_compatible(config) -> bool:
-    """True when text geometry matches a pinned Qwen3.5-4B or Qwen3.5-9B MMFlash DFlash draft."""
+    """True when text geometry matches the pinned Qwen3.5-9B MMFlash DFlash draft profile."""
     return (
         config.vocabulary == 248320
-        and _text_config_geometry(config.text) in (CANONICAL_4B_GEOMETRY, CANONICAL_9B_GEOMETRY)
+        and _text_config_geometry(config.text) == CANONICAL_9B_GEOMETRY
     )
+
+
+def _validate_local_draft_checkpoint(path: Path, expected_method: str | None) -> None:
+    """Validate local --draft-checkpoint config.json against the planned draft method and budget."""
+    try:
+        raw = json.loads((path / "config.json").read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise UsageError(f"--draft-checkpoint {path}: unreadable config.json ({exc})") from exc
+    if not isinstance(raw, dict):
+        raise UsageError(f"--draft-checkpoint {path}: config.json must be a JSON object")
+    architectures = raw.get("architectures")
+    if expected_method == "dflash":
+        if architectures != ["DFlashDraftModel"]:
+            raise UsageError(
+                f"--draft-checkpoint {path}: expected architectures ['DFlashDraftModel'] for --speculative-method dflash"
+            )
+        required = {
+            "hidden_size": 4096,
+            "intermediate_size": 12288,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "vocab_size": 248320,
+            "use_sliding_window": False,
+        }
+        for key, value in required.items():
+            actual = raw.get(key, False if key == "use_sliding_window" else None)
+            if type(actual) is not type(value) or actual != value:
+                raise UsageError(
+                    f"--draft-checkpoint {path}: {key}={actual!r} disagrees with the budgeted 9B MMFlash profile ({value!r})"
+                )
+    elif expected_method == "dflash2":
+        if architectures != ["DFlash2DraftModel"]:
+            raise UsageError(
+                f"--draft-checkpoint {path}: expected architectures ['DFlash2DraftModel'] for --speculative-method dflash2"
+            )
+        required = {
+            "hidden_size": 5120,
+            "intermediate_size": 17408,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "vocab_size": 248320,
+            "use_sliding_window": True,
+            "sliding_window": 2048,
+        }
+        for key, value in required.items():
+            actual = raw.get(key)
+            if type(actual) is not type(value) or actual != value:
+                raise UsageError(
+                    f"--draft-checkpoint {path}: {key}={actual!r} disagrees with the budgeted 27B DFlash2 profile ({value!r})"
+                )
 
 
 def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
@@ -260,7 +308,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
         ranks = {1: mtp_cost}
         plain_ranks = {1: plain_cost}
     elif _dflash_compatible(config):
-        draft_bytes = _DRAFT_BYTES_9B if config.hidden == 4096 else _DRAFT_BYTES_4B
+        draft_bytes = _DRAFT_BYTES_9B
         mtp_page = kv_page_bytes(config, mtp=True, draft_page_bytes=_MMFLASH_PAGE_BYTES)
         mtp_row = state_row_bytes(
             config, mtp=True, verification_width=16, rotary_offset=False,
@@ -396,7 +444,7 @@ class Qwen38DenseParameters(RecipeParameters):
                 or resolved.draft_checkpoint is not None
             ):
                 raise UsageError(
-                    f"{alias}: DFlash/DFlash2 speculation requires a Qwen3.8-27B, Qwen3.5-9B, or Qwen3.5-4B compatible checkpoint; "
+                    f"{alias}: DFlash/DFlash2 speculation requires a Qwen3.8-27B or Qwen3.5-9B compatible checkpoint; "
                     f"omit {', '.join(given) if given else 'speculation flags'} or pass --no-mtp"
                 )
             resolved = replace(resolved.without_speculation(), draft_checkpoint=None)
@@ -416,21 +464,17 @@ class Qwen38DenseParameters(RecipeParameters):
     def validate(self, context: ParameterContext) -> None:
         if self.speculation is not None and not _speculation_supported(context):
             raise UsageError(
-                f"{context.alias}: DFlash/DFlash2 speculation requires a Qwen3.8-27B, Qwen3.5-9B, or Qwen3.5-4B compatible checkpoint;"
+                f"{context.alias}: DFlash/DFlash2 speculation requires a Qwen3.8-27B or Qwen3.5-9B compatible checkpoint;"
                 " pass --no-mtp"
             )
-        super().validate(context)
-        if self.draft_checkpoint is not None:
-            if self.speculation is None:
-                raise UsageError("--draft-checkpoint requires speculation to be enabled")
-            from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
-
-            if not has_draft_checkpoint_files(Path(self.draft_checkpoint).expanduser()):
-                raise UsageError(
-                    f"--draft-checkpoint {self.draft_checkpoint}: requires config.json and model.safetensors"
-                )
-        if self.speculation is not None and self.draft_checkpoint is None:
-            expected_method = _expected_speculation_method(context)
+        validation_context = (
+            replace(context, defaults=context.defaults._for_context(context))
+            if isinstance(context.defaults, Qwen38DenseParameters)
+            else context
+        )
+        super().validate(validation_context)
+        expected_method = _expected_speculation_method(context)
+        if self.speculation is not None:
             if (
                 expected_method is not None
                 and self.speculation.method is not None
@@ -440,6 +484,17 @@ class Qwen38DenseParameters(RecipeParameters):
                     f"--speculative-method {self.speculation.method}: {context.alias} requires"
                     f" --speculative-method {expected_method}"
                 )
+        if self.draft_checkpoint is not None:
+            if self.speculation is None:
+                raise UsageError("--draft-checkpoint requires speculation to be enabled")
+            from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
+
+            draft_dir = Path(self.draft_checkpoint).expanduser()
+            if not has_draft_checkpoint_files(draft_dir):
+                raise UsageError(
+                    f"--draft-checkpoint {self.draft_checkpoint}: requires config.json and model.safetensors"
+                )
+            _validate_local_draft_checkpoint(draft_dir, expected_method or self.speculation.method)
         if self.vision is not None and not self.vision.language_model_only and not _vision_supported(context):
             if self.vision.image_concurrency is not None or "--image-concurrency" in context.explicit_flags:
                 raise UsageError(
@@ -468,8 +523,6 @@ class Qwen38DenseParameters(RecipeParameters):
         draft_bytes = 0 if context.checkpoint is None else context.checkpoint.draft_bytes
         if draft_bytes == _DRAFT_BYTES_9B:
             rows, cols = 248320, 4096
-        elif draft_bytes == _DRAFT_BYTES_4B:
-            rows, cols = 248320, 2560
         else:
             from .draft_config import PROFILE
 
@@ -501,7 +554,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     speculation = plan.speculation
     if speculation is not None and plan.checkpoint.draft_bytes == 0:
         raise UsageError(
-            f"{plan.checkpoint.alias}: DFlash/DFlash2 speculation requires a Qwen3.8-27B, Qwen3.5-9B, or Qwen3.5-4B compatible checkpoint;"
+            f"{plan.checkpoint.alias}: DFlash/DFlash2 speculation requires a Qwen3.8-27B or Qwen3.5-9B compatible checkpoint;"
             " pass --no-mtp"
         )
     draft_snapshot = None
@@ -514,7 +567,9 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             from hyperflare_recipes.components.draft_snapshot import SINGLE_FILE_DRAFT_ALLOW_PATTERNS
             from .draft_config import draft_source
 
-            repository, revision = draft_source(_checkpoint_geometry(snapshot))
+            repository, revision = draft_source(
+                _checkpoint_geometry(snapshot), draft_bytes=plan.checkpoint.draft_bytes
+            )
             draft_snapshot = Path(snapshot_download(
                 repository, revision=revision, cache_dir=plan.hub_cache,
                 allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
@@ -690,7 +745,7 @@ RECIPE = Recipe(
             packed_verification=True,
             graph_budget=64,
             method="dflash2",
-            supported_methods=("dflash2", "dflash"),
+            supported_methods=("dflash2",),
         ),
         vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
@@ -741,12 +796,53 @@ QWEN35_DENSE_RECIPE = Recipe(
             alias="qwen3.5-4b", repository="Qwen/Qwen3.5-4B",
             revision="851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
             architecture="Qwen3_5ForConditionalGeneration",
-            stored_bytes=9_319_737_856, device_bytes=8_411_510_272 + _DRAFT_BYTES_4B,
-            draft_bytes=_DRAFT_BYTES_4B, expansion_bytes=0,
-            **_online_mxfp8_kwargs(5_065_610_752 + _DRAFT_BYTES_4B),
-            ranks=_4B_MTP_RANKS, plain_ranks=_4B_RANKS,
+            stored_bytes=9_319_737_856, device_bytes=8_411_510_272,
+            draft_bytes=0, expansion_bytes=0,
+            **_online_mxfp8_kwargs(5_065_610_752),
+            ranks=_4B_RANKS, plain_ranks=_4B_RANKS,
             served_model_name="Qwen3.5-4B",
         ),
+        Checkpoint(
+            alias="qwen3.5-2b", repository="Qwen/Qwen3.5-2B",
+            revision="15852e8c16360a2fea060d615a32b45270f8a8fc",
+            architecture="Qwen3_5ForConditionalGeneration",
+            stored_bytes=4_548_144_832, device_bytes=3_763_655_360,
+            draft_bytes=0, expansion_bytes=0,
+            **_online_mxfp8_kwargs(2_476_843_712),
+            ranks=_2B_RANKS, plain_ranks=_2B_RANKS,
+            served_model_name="Qwen3.5-2B",
+        ),
+    ),
+    context=262144,
+    page_tokens=128,
+    parameters=Qwen38DenseParameters(
+        max_concurrency=32,
+        max_concurrency_limit=64,
+        prefill_chunk=4096,
+        speculation=None,
+        vision=VisionParameters(separable_encoder=True),
+        prompt_logprobs=PromptLogprobsParameters(),
+        mixed_prefill=MixedPrefillParameters(),
+        draft_quantization=DraftQuantizationParameters(),
+    ),
+    verification_rows=0,
+    benchmark_world_sizes=(1,),
+    speculation_study=False,
+    benchmark_language_model_only=True,
+    max_images=4,
+    image_bytes=32 << 20,
+    ranks=_4B_RANKS,
+    plain_ranks=_4B_RANKS,
+)
+
+QWEN35_9B_RECIPE = Recipe(
+    name="qwen35_9b",
+    served_model_name="Qwen3.5-9B",
+    prepare=prepare,
+    usage=usage,
+    inspect_replacement=_inspect_replacement,
+    sampling_defaults=QWEN35_DENSE_RECIPE.sampling_defaults,
+    checkpoints=(
         Checkpoint(
             alias="qwen3.5-9b", repository="Qwen/Qwen3.5-9B",
             revision="c202236235762e1c871ad0ccb60c8ee5ba337b9a",
@@ -788,47 +884,6 @@ QWEN35_DENSE_RECIPE = Recipe(
     image_bytes=32 << 20,
     ranks=_9B_MTP_RANKS,
     plain_ranks=_9B_RANKS,
-)
-
-QWEN35_2B_RECIPE = Recipe(
-    name="qwen35_2b",
-    served_model_name="Qwen3.5-2B",
-    prepare=prepare,
-    usage=usage,
-    inspect_replacement=_inspect_replacement,
-    sampling_defaults=QWEN35_DENSE_RECIPE.sampling_defaults,
-    checkpoints=(
-        Checkpoint(
-            alias="qwen3.5-2b", repository="Qwen/Qwen3.5-2B",
-            revision="15852e8c16360a2fea060d615a32b45270f8a8fc",
-            architecture="Qwen3_5ForConditionalGeneration",
-            stored_bytes=4_548_144_832, device_bytes=3_763_655_360,
-            draft_bytes=0, expansion_bytes=0,
-            **_online_mxfp8_kwargs(2_476_843_712),
-            ranks=_2B_RANKS, plain_ranks=_2B_RANKS,
-            served_model_name="Qwen3.5-2B",
-        ),
-    ),
-    context=262144,
-    page_tokens=128,
-    parameters=Qwen38DenseParameters(
-        max_concurrency=32,
-        max_concurrency_limit=64,
-        prefill_chunk=4096,
-        speculation=None,
-        vision=VisionParameters(separable_encoder=True),
-        prompt_logprobs=PromptLogprobsParameters(),
-        mixed_prefill=MixedPrefillParameters(),
-        draft_quantization=DraftQuantizationParameters(),
-    ),
-    verification_rows=0,
-    benchmark_world_sizes=(1,),
-    speculation_study=False,
-    benchmark_language_model_only=True,
-    max_images=4,
-    image_bytes=32 << 20,
-    ranks=_2B_RANKS,
-    plain_ranks=_2B_RANKS,
 )
 
 _QWEN35_08B_RANKS = MappingProxyType({1: RankCosts(
