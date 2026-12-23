@@ -1215,6 +1215,7 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
         "inkling2_mini": "inkling2",
         "qwen4_35b": "qwen38",
         "qwen35_dense": "qwen38_dense",
+        "qwen35_2b": "qwen38_dense",
         "qwen35_08b": "qwen38_dense",
     }.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{bootstrap_name}.bootstrap")
