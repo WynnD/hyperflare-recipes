@@ -258,6 +258,11 @@ def compute_merge_gate(
         _launch(_compute_merge_gate_kernel, (1,), (positions, gate), ROWS=rows, TOPK=int(topk), BLOCK=block, num_warps=4)
 
 
+def _validate_topk(topk: int) -> None:
+    if topk < 1 or (topk & (topk - 1)) != 0:
+        raise ValueError(f"Mistral 5 DCP requires a positive power-of-two topk, got {topk}")
+
+
 def prepare_pack_scores(
     indices: torch.Tensor,
     scores: torch.Tensor,
@@ -267,6 +272,7 @@ def prepare_pack_scores(
     gate: torch.Tensor | None = None,
 ):
     rows, topk = int(indices.shape[0]), int(indices.shape[1])
+    _validate_topk(topk)
     gate_arg = local_lens if gate is None else gate
     has_gate = gate is not None
     options = dict(TOPK=topk, HAS_GATE=has_gate, num_warps=4)
@@ -314,14 +320,14 @@ def pack_scores(
         assert options is not None
         launch_triton(_pack_scores_kernel, compiled, args, (rows, 1, 1), **options)
     else:
+        _validate_topk(topk)
         _launch(_pack_scores_kernel, (rows,), args, TOPK=topk, HAS_GATE=gate is not None, num_warps=4)
 
 
 def _validate_merge_args(shards: ContextShards, topk: int) -> int:
     if shards.world not in _SUPPORTED_MERGE_WORLDS:
         raise ValueError(f"Mistral 5 DCP merge supports world sizes 2, 4, and 8, got {shards.world}")
-    if topk < 1 or (topk & (topk - 1)) != 0:
-        raise ValueError(f"Mistral 5 DCP merge requires a positive power-of-two topk, got {topk}")
+    _validate_topk(topk)
     # Range [0, topk] has topk + 1 outcomes; bit_length() == ceil(log2(topk + 1)) guarantees lo == hi.
     return topk.bit_length()
 
@@ -378,9 +384,9 @@ def merge_owned_topk(
     options: dict | None = None,
 ) -> None:
     rows, topk = int(out_indices.shape[0]), int(out_indices.shape[1])
-    iters = _validate_merge_args(shards, topk)
+    if compiled is None:
+        iters = _validate_merge_args(shards, topk)
     assert shards.index is not None
-    num_warps = 8
     gate_arg = local_lens if gate is None else gate
     args = (
         gathered_scores,
@@ -405,7 +411,7 @@ def merge_owned_topk(
             TOPK=topk,
             ITERS=iters,
             HAS_GATE=gate is not None,
-            num_warps=num_warps,
+            num_warps=8,
         )
 
 

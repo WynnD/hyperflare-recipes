@@ -29,6 +29,7 @@ from hyperflare_recipes.recipes.mistral5.dcp import (
     merge_owned_topk,
     pack_scores,
     prepare_merge_owned_topk,
+    prepare_pack_scores,
 )
 from hyperflare_recipes.recipes.mistral5.decoder import PreparedMistral5Decoder
 from hyperflare_recipes.recipes.mistral5.pool import PAGE_TOKENS
@@ -402,14 +403,20 @@ def test_dcp_merge_rejects_unsupported_world_cpu(bad_world: int) -> None:
 
 @pytest.mark.parametrize("bad_topk", [0, 3, 1000, 3000])
 def test_dcp_merge_rejects_non_power_of_two_topk_cpu(bad_topk: int) -> None:
-    """prepare_merge_owned_topk and merge_owned_topk reject non-power-of-two topk widths."""
+    """pack_scores and merge_owned_topk preparation and launch reject non-power-of-two topk widths."""
     rows = 2
     shards = ContextShards.on(0, 2, "cpu")
     gathered = torch.empty((rows, 2 * max(bad_topk, 1)), dtype=torch.float32)
     own_idx = torch.empty((rows, bad_topk), dtype=torch.int32)
+    scores = torch.empty((rows, bad_topk), dtype=torch.float32)
+    packed = torch.empty((rows, bad_topk), dtype=torch.float32)
     local_lens = torch.zeros((rows,), dtype=torch.int32)
     out_idx = torch.empty((rows, bad_topk), dtype=torch.int32)
 
+    with pytest.raises(ValueError, match="power-of-two topk"):
+        prepare_pack_scores(own_idx, scores, local_lens, packed)
+    with pytest.raises(ValueError, match="power-of-two topk"):
+        pack_scores(own_idx, scores, local_lens, packed)
     with pytest.raises(ValueError, match="power-of-two topk"):
         prepare_merge_owned_topk(gathered, own_idx, local_lens, out_idx, shards)
     with pytest.raises(ValueError, match="power-of-two topk"):

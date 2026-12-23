@@ -948,9 +948,13 @@ def _worker_tp2_dcp2_merge_collective_gate1_parity(rank: int, port: int, result_
                         sc_norm = 0.0 if sc == 0.0 else sc
                         cands.append((sc_norm, -r, -li, r, li))
             cands.sort(reverse=True)
-            for col, (_sc, _nr, _nli, r, li) in enumerate(cands[:topk]):
+            top = cands[:topk]
+            for _sc, _nr, _nli, r, li in top:
                 ref_owned[r][row].append(li)
-                ref_global[row, col] = li * world + r
+            # Pass ascending global positions to the reference attention so parity also asserts
+            # order invariance against DCP ranks' descending (score, -local_idx) output order.
+            for col, gpos in enumerate(sorted(li * world + r for _sc, _nr, _nli, r, li in top)):
+                ref_global[row, col] = gpos
 
         def make_fp8_cache():
             k_c = torch.zeros((num_pages, PAGE_TOKENS, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
