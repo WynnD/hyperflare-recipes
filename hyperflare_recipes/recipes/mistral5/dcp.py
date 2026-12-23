@@ -13,9 +13,10 @@ its top-2048 float32 scores (4 bytes/candidate), all-gathers scores across ranks
 the exchange completely via a device gate when all rows have ``global_pos < topk``),
 finds its exact owned prefix in the global top-2048 under the deterministic total order
 ``(score, -rank, -local_idx)`` via one local sort and a rank-local cutoff binary search,
-and writes its owned indices front-compacted with ``-1`` padding. Queries are all-gathered
-across head shards, attended locally with ``output_lse`` (base e), and combined back to
-each rank's head shard via ``PreparedLseReduceScatter``.
+and writes its owned indices front-compacted in descending ``(score, -local_idx)`` order
+with ``-1`` padding. Downstream selected-position attention accepts arbitrary index order.
+Queries are all-gathered across head shards, attended locally with ``output_lse`` (base e),
+and combined back to each rank's head shard via ``PreparedLseReduceScatter``.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from .pool import PAGE_TOKENS
 SLICE_ROWS = 256
 _SUPPORTED_MERGE_WORLDS = (2, 4, 8)
 _EMPTY_KEY = tl.constexpr(-9223372036854775808)
+_INVALID_ORD = tl.constexpr(-2147483648)  # INT32_MIN < ord(-FLT_MAX) - 1 = -2139095041
 _LOCAL_IDX_MASK = tl.constexpr(0x3FFFFFFF)  # 30 bits -> supports >1B local tokens (2B-8B global context)
 
 
@@ -163,7 +165,8 @@ def _merge_owned_topk_kernel(
     over valid candidates (``0 <= local_idx < local_len``, non-NaN, ``score > -inf``). Each rank
     sorts only its own ``TOPK`` candidates once, then binary-searches over ``[0, num_own_valid]``
     for the largest prefix ``lo`` whose element ``lo - 1`` has global rank ``<= TOPK`` across all
-    ``WORLD`` ranks.
+    ``WORLD`` ranks. Valid owned indices are written front-compacted in descending
+    ``(score, -local_idx)`` order followed by ``-1`` padding.
     """
     if HAS_GATE:
         if tl.load(gate_ptr) == 0:
@@ -177,19 +180,21 @@ def _merge_owned_topk_kernel(
     own_idx = tl.load(own_indices_ptr + row * own_stride + cols).to(tl.int32)
     s_own = tl.load(base_g + rank.to(tl.int64) * TOPK + cols).to(tl.float32)
     own_valid = (own_idx >= 0) & (own_idx < local_len) & (s_own > -float("inf")) & (s_own == s_own)
-    own_enc = tl.where(own_valid, _LOCAL_IDX_MASK - own_idx, 0).to(tl.int64)
+    # _LOCAL_IDX_MASK is (1 << 30) - 1, so XOR reverses valid 30-bit local_idx order without underflow.
+    own_enc = tl.where(own_valid, own_idx ^ _LOCAL_IDX_MASK, 0).to(tl.int64)
     own_key = tl.where(own_valid, (_orderable(s_own).to(tl.int64) << 32) | own_enc, _EMPTY_KEY)
 
     k_own = tl.sort(own_key, descending=True)
     ord_own_sorted = (k_own >> 32).to(tl.int32)
-    idx_own_sorted = (_LOCAL_IDX_MASK - (k_own & _LOCAL_IDX_MASK)).to(tl.int32)
+    idx_own_sorted = (k_own & _LOCAL_IDX_MASK).to(tl.int32) ^ _LOCAL_IDX_MASK
     num_own_valid = tl.sum((k_own != _EMPTY_KEY).to(tl.int32), axis=0)
 
     if WORLD == 2:
         peer = 1 - rank
         s_peer = tl.load(base_g + peer.to(tl.int64) * TOPK + cols).to(tl.float32)
         peer_valid = (s_peer > -float("inf")) & (s_peer == s_peer)
-        ord_peer = _orderable(s_peer)
+        # Sentinelize invalid peer slots to INT32_MIN so peer_valid does not stay live across ITERS.
+        ord_peer = tl.where(peer_valid, _orderable(s_peer), _INVALID_ORD)
         peer_higher = (peer < rank).to(tl.int32)
 
     lo = tl.zeros((), dtype=tl.int32)
@@ -200,14 +205,14 @@ def _merge_owned_topk_kernel(
             pivot = tl.sum(tl.where(cols == (mid - 1), ord_own_sorted, 0), axis=0)
             if WORLD == 2:
                 # Lower ranks win cross-rank score ties: ord_peer >= pivot iff ord_peer > pivot - 1.
-                # Valid scores (> -inf) satisfy ord >= -2139095040, so pivot - 1 never underflows int32.
+                # Valid scores (> -inf) satisfy ord >= -2139095040, so pivot - 1 >= -2139095041 > _INVALID_ORD.
                 thresh = pivot - peer_higher
-                global_rank = mid + tl.sum((peer_valid & (ord_peer > thresh)).to(tl.int32), axis=0)
+                global_rank = mid + tl.sum((ord_peer > thresh).to(tl.int32), axis=0)
             else:
                 global_rank = mid
                 for p in range(WORLD):
                     if p != rank:
-                        s_p = tl.load(base_g + p.to(tl.int64) * TOPK + cols).to(tl.float32)
+                        s_p = tl.load(base_g + p * TOPK + cols).to(tl.float32)
                         v_p = (s_p > -float("inf")) & (s_p == s_p)
                         thresh = pivot - (p < rank).to(tl.int32)
                         global_rank += tl.sum((v_p & (_orderable(s_p) > thresh)).to(tl.int32), axis=0)
