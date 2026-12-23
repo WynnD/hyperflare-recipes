@@ -19,7 +19,7 @@ from ignition import planning
 from ignition.cli import parse_args, preparation
 from ignition.cli.config import Configuration
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext
+from ignition.parameters import ParameterContext, ParameterScope
 from ignition.preparation.rebuild_manifest import declare_weights, weight_payload_declaration
 
 from hyperflare_recipes.components.model import canonical_tree
@@ -688,6 +688,47 @@ def test_replacement_inspection_and_parameter_lifecycle(tmp_path):
     assert default_9b_plan.speculation.draft_tokens == 15
     assert default_9b_plan.image_concurrency == 4
 
+    # Default local 9B reproduction_args round-trip through parse_args -> resolve_parameters,
+    # explicit --speculative-method dflash parses cleanly, and --speculative-method dflash2 is rejected.
+    default_9b_ctx = ParameterContext(
+        recipe=model_9b.recipe, checkpoint=model_9b.checkpoint,
+        root=default_9b_plan.parameters, defaults=model_9b.recipe.parameters,
+        world_size=default_9b_plan.world_size, gpus=default_9b_plan.gpus,
+    )
+    default_9b_repro = default_9b_plan.parameters.reproduction_args(default_9b_ctx)
+    default_9b_repro_args = parse_args(["export", str(dir_9b), *default_9b_repro], recipes=recipes())
+    default_9b_repro_params = preparation.resolve_parameters(model_9b, default_9b_repro_args, configuration)
+    assert default_9b_repro_params.speculation is not None
+    assert default_9b_repro_params.speculation.method == "dflash"
+    assert default_9b_repro_params.speculation.draft_tokens == 15
+
+    explicit_9b_args = parse_args(
+        ["export", str(dir_9b), "--speculative-method", "dflash", "--online-mxfp8"],
+        recipes=recipes(),
+    )
+    explicit_9b_params = preparation.resolve_parameters(model_9b, explicit_9b_args, configuration)
+    explicit_9b_plan = preparation.derive(configuration, model_9b, host, gpus="0", parameters=explicit_9b_params)
+    explicit_9b_ctx = ParameterContext(
+        recipe=model_9b.recipe, checkpoint=model_9b.checkpoint,
+        root=explicit_9b_plan.parameters, defaults=model_9b.recipe.parameters,
+        world_size=explicit_9b_plan.world_size, gpus=explicit_9b_plan.gpus,
+    )
+    assert (
+        "speculation.draft_body_quantization",
+        ParameterScope.DRAFT_WEIGHT,
+        "mxfp8",
+    ) in explicit_9b_plan.parameters.manifest_parameters(explicit_9b_ctx)
+    explicit_9b_repro = explicit_9b_plan.parameters.reproduction_args(explicit_9b_ctx)
+    explicit_9b_repro_args = parse_args(["export", str(dir_9b), *explicit_9b_repro], recipes=recipes())
+    explicit_9b_repro_params = preparation.resolve_parameters(model_9b, explicit_9b_repro_args, configuration)
+    assert explicit_9b_repro_params.speculation is not None
+    assert explicit_9b_repro_params.speculation.method == "dflash"
+    assert explicit_9b_repro_params.online_mxfp8.enabled is True
+
+    with pytest.raises(SystemExit) as bad_9b_method:
+        parse_args(["export", str(dir_9b), "--speculative-method", "dflash2"], recipes=recipes())
+    assert bad_9b_method.value.code == 2
+
     # --no-mtp disables speculation and allows --mixed-prefill on 9B replacements.
     for extra in (["--no-mtp"], ["--no-mtp", "--mixed-prefill"], ["--no-mtp", "--online-mxfp8"]):
         args = parse_args(["export", str(dir_9b), *extra], recipes=recipes())
@@ -722,6 +763,16 @@ def test_replacement_inspection_and_parameter_lifecycle(tmp_path):
             params = preparation.resolve_parameters(local_model, args, configuration)
             plan = preparation.derive(configuration, local_model, host, gpus="0", parameters=params)
             assert plan.speculation is None
+            if not extra:
+                ctx = ParameterContext(
+                    recipe=local_model.recipe, checkpoint=local_model.checkpoint,
+                    root=plan.parameters, defaults=local_model.recipe.parameters,
+                    world_size=plan.world_size, gpus=plan.gpus,
+                )
+                repro = plan.parameters.reproduction_args(ctx)
+                assert "--no-mtp" not in repro
+                repro_args = parse_args(["export", str(local_dir), *repro], recipes=recipes())
+                assert preparation.resolve_parameters(local_model, repro_args, configuration).speculation is None
         for bad_flags in (
             ["--mtp-draft-tokens", "7"],
             ["--speculative-token-capacity", "64"],
@@ -831,6 +882,27 @@ def test_hub_repository_and_revision_routing(monkeypatch, tmp_path):
     assert resolved_unpinned.checkpoint.device_bytes == (19_306_216_416 - VISION_TOWER_BYTES_9B) + _DRAFT_BYTES_9B
     assert resolved_unpinned.checkpoint.plain_ranks[1].state_row_bytes == 53_616_896
     assert resolved_unpinned.checkpoint.ranks[1].state_row_bytes == 60_825_856
+
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    unpinned_spec = f"Qwen/Qwen3.5-9B@{unpinned}"
+    unpinned_args = parse_args(["export", unpinned_spec, "--speculative-method", "dflash"], recipes=recipes())
+    unpinned_params = preparation.resolve_parameters(resolved_unpinned, unpinned_args, configuration)
+    assert unpinned_params.speculation is not None
+    assert unpinned_params.speculation.method == "dflash"
+    assert unpinned_params.speculation.draft_tokens == 15
+    unpinned_ctx = ParameterContext(
+        recipe=resolved_unpinned.recipe, checkpoint=resolved_unpinned.checkpoint,
+        root=unpinned_params, defaults=resolved_unpinned.recipe.parameters,
+        world_size=1, gpus=(_gpu(72),),
+    )
+    unpinned_repro = unpinned_params.reproduction_args(unpinned_ctx)
+    unpinned_repro_args = parse_args(["export", unpinned_spec, *unpinned_repro], recipes=recipes())
+    unpinned_repro_params = preparation.resolve_parameters(resolved_unpinned, unpinned_repro_args, configuration)
+    assert unpinned_repro_params.speculation is not None
+    assert unpinned_repro_params.speculation.method == "dflash"
+    assert unpinned_repro_params.speculation.draft_tokens == 15
 
 
 def test_qwen35_dense_bench_requires_prefill_and_builds_prefill_config(tmp_path):

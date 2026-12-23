@@ -36,6 +36,15 @@ from hyperflare_recipes.parameters import (
     mxfp8_packed_bytes,
 )
 
+from .draft_config import (
+    DRAFT_BYTES_27B as _DRAFT_BYTES_27B,
+    DRAFT_BYTES_9B as _DRAFT_BYTES_9B,
+    GEOMETRY_27B as CANONICAL_27B_GEOMETRY,
+    GEOMETRY_9B as CANONICAL_9B_GEOMETRY,
+    MMFLASH_9B_PROFILE,
+    PROFILE,
+)
+
 _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES = any(
     item.name == "online_quantized_device_bytes" for item in fields(Checkpoint)
 )
@@ -91,6 +100,7 @@ def _online_mxfp8_device_bytes(config, base_device_bytes: int) -> int | None:
         return None
     return base_device_bytes - saving
 
+
 # Image feature slot: 16,384 BF16 vectors at each language-model hidden width.
 VISION_SLOT_BYTES = 16_384 * 5_120 * 2  # 167,772,160 (27B)
 VISION_SLOT_BYTES_2B = 16_384 * 2_048 * 2  # 67,108,864 (2B)
@@ -111,9 +121,6 @@ VISION_BYTES_4B = VISION_TOWER_BYTES_4B + VISION_INPUT_BYTES
 VISION_BYTES_9B = VISION_TOWER_BYTES_9B + VISION_INPUT_BYTES
 
 _GRAPH_BYTES = 4 << 30
-_DRAFT_BYTES_27B = 3_953_666_560
-# BF16 tensor payload plus stacked context_kv for the pinned Qwen3.5-9B MMFlash DFlashDraftModel checkpoint.
-_DRAFT_BYTES_9B = 2_181_138_944
 # Five DFlash2 layers each store key and value FP8 KV rings of [2048, 8, 128].
 _DRAFT_CONTEXT_REGION_BYTES_27B = (2048 * 8 * 128,) * 10
 # Five full-attention MMFlash draft layers each store paged FP8 KV of [128, 8, 128] per page.
@@ -184,6 +191,19 @@ def _dflash_compatible(config) -> bool:
     )
 
 
+def _profile_value_matches(actual: Any, expected: Any) -> bool:
+    if type(expected) in (int, bool):
+        return type(actual) is type(expected) and actual == expected
+    if type(expected) is float:
+        return type(actual) in (int, float) and actual == expected
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and all(
+            key in actual and _profile_value_matches(actual[key], entry)
+            for key, entry in expected.items()
+        )
+    return actual == expected
+
+
 def _validate_local_draft_checkpoint(path: Path, expected_method: str | None) -> None:
     """Validate local --draft-checkpoint config.json against the planned draft method and budget."""
     try:
@@ -194,48 +214,25 @@ def _validate_local_draft_checkpoint(path: Path, expected_method: str | None) ->
         raise UsageError(f"--draft-checkpoint {path}: config.json must be a JSON object")
     architectures = raw.get("architectures")
     if expected_method == "dflash":
-        if architectures != ["DFlashDraftModel"]:
-            raise UsageError(
-                f"--draft-checkpoint {path}: expected architectures ['DFlashDraftModel'] for --speculative-method dflash"
-            )
-        required = {
-            "hidden_size": 4096,
-            "intermediate_size": 12288,
-            "num_hidden_layers": 5,
-            "num_attention_heads": 32,
-            "num_key_value_heads": 8,
-            "head_dim": 128,
-            "vocab_size": 248320,
-            "use_sliding_window": False,
-        }
-        for key, value in required.items():
-            actual = raw.get(key, False if key == "use_sliding_window" else None)
-            if type(actual) is not type(value) or actual != value:
-                raise UsageError(
-                    f"--draft-checkpoint {path}: {key}={actual!r} disagrees with the budgeted 9B MMFlash profile ({value!r})"
-                )
+        expected_arch = ["DFlashDraftModel"]
+        required = MMFLASH_9B_PROFILE
+        profile_label = "9B MMFlash profile"
     elif expected_method == "dflash2":
-        if architectures != ["DFlash2DraftModel"]:
-            raise UsageError(
-                f"--draft-checkpoint {path}: expected architectures ['DFlash2DraftModel'] for --speculative-method dflash2"
-            )
-        required = {
-            "hidden_size": 5120,
-            "intermediate_size": 17408,
-            "num_hidden_layers": 5,
-            "num_attention_heads": 32,
-            "num_key_value_heads": 8,
-            "head_dim": 128,
-            "vocab_size": 248320,
-            "use_sliding_window": True,
-            "sliding_window": 2048,
-        }
-        for key, value in required.items():
+        expected_arch = ["DFlash2DraftModel"]
+        required = {**PROFILE, "use_sliding_window": True}
+        profile_label = "27B DFlash2 profile"
+    else:
+        return
+    if architectures != expected_arch:
+        raise UsageError(
+            f"--draft-checkpoint {path}: expected architectures {expected_arch!r} for --speculative-method {expected_method}"
+        )
+    for key, value in required.items():
+        if key not in raw or not _profile_value_matches(raw[key], value):
             actual = raw.get(key)
-            if type(actual) is not type(value) or actual != value:
-                raise UsageError(
-                    f"--draft-checkpoint {path}: {key}={actual!r} disagrees with the budgeted 27B DFlash2 profile ({value!r})"
-                )
+            raise UsageError(
+                f"--draft-checkpoint {path}: {key}={actual!r} disagrees with the budgeted {profile_label} ({value!r})"
+            )
 
 
 def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
@@ -375,7 +372,9 @@ class Qwen38DenseParameters(RecipeParameters):
     """Preparation parameters for Qwen3.8 and Qwen3.5 dense checkpoints."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
-    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters()
+    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
+        inherit_draft_body_methods=("dflash", "dflash2"),
+    )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
     )
@@ -391,22 +390,30 @@ class Qwen38DenseParameters(RecipeParameters):
         help="local DFlash or DFlash2 draft checkpoint directory (overrides the pinned Hub draft)",
     )
 
+    def _with_expected_speculation(self, context: ParameterContext | None) -> Qwen38DenseParameters:
+        if (
+            self.speculation is not None
+            and _speculation_supported(context)
+            and _expected_speculation_method(context) == "dflash"
+            and self.speculation.method != "dflash"
+        ):
+            return replace(
+                self,
+                speculation=replace(
+                    self.speculation,
+                    method="dflash",
+                    draft_tokens=15 if self.speculation.draft_tokens == 7 else self.speculation.draft_tokens,
+                    supported_methods=("dflash",),
+                ),
+            )
+        return self
+
     def _for_context(self, context: ParameterContext | None) -> Qwen38DenseParameters:
         current = self
         if current.speculation is not None and not _speculation_supported(context):
             current = replace(current, speculation=None, draft_checkpoint=None)
-        elif current.speculation is not None:
-            expected_method = _expected_speculation_method(context)
-            if expected_method == "dflash" and current.speculation.method == "dflash2":
-                current = replace(
-                    current,
-                    speculation=replace(
-                        current.speculation,
-                        method="dflash",
-                        draft_tokens=15 if current.speculation.draft_tokens == 7 else current.speculation.draft_tokens,
-                        supported_methods=("dflash",),
-                    ),
-                )
+        else:
+            current = current._with_expected_speculation(context)
         if current.vision is not None and not current.vision.language_model_only and not _vision_supported(context):
             current = replace(
                 current,
@@ -414,24 +421,36 @@ class Qwen38DenseParameters(RecipeParameters):
             )
         return current
 
+    def _normalize_context(
+        self, context: ParameterContext | None,
+    ) -> tuple[Qwen38DenseParameters, ParameterContext | None]:
+        effective = self._for_context(context)
+        if context is None:
+            return effective, None
+        defaults = (
+            context.defaults._for_context(context)
+            if isinstance(context.defaults, Qwen38DenseParameters)
+            else context.defaults
+        )
+        root = (
+            effective
+            if context.root is None or context.root is self
+            else (
+                context.root._for_context(context)
+                if isinstance(context.root, Qwen38DenseParameters)
+                else context.root
+            )
+        )
+        return effective, replace(context, root=root, defaults=defaults)
+
+    def add_arguments(self, parser, context: ParameterContext, *, include_multi_host: bool = True) -> None:
+        base = self._with_expected_speculation(context)
+        ctx = replace(context, root=base, defaults=base) if base is not self else context
+        super(Qwen38DenseParameters, base).add_arguments(parser, ctx, include_multi_host=include_multi_host)
+
     def resolve(self, args: Any, configuration: Any, alias: str,
                 context: ParameterContext) -> Qwen38DenseParameters:
-        base = self
-        if (
-            _speculation_supported(context)
-            and _expected_speculation_method(context) == "dflash"
-            and base.speculation is not None
-            and base.speculation.method != "dflash"
-        ):
-            base = replace(
-                base,
-                speculation=replace(
-                    base.speculation,
-                    method="dflash",
-                    draft_tokens=15,
-                    supported_methods=("dflash",),
-                ),
-            )
+        base = self._with_expected_speculation(context)
         resolved = super(Qwen38DenseParameters, base).resolve(args, configuration, alias, context)
         explicit = explicit_flags_from_args(args)
         if resolved.speculation is not None and not _speculation_supported(context):
@@ -521,28 +540,28 @@ class Qwen38DenseParameters(RecipeParameters):
             return weights_bytes
 
         draft_bytes = 0 if context.checkpoint is None else context.checkpoint.draft_bytes
-        if draft_bytes == _DRAFT_BYTES_9B:
-            rows, cols = 248320, 4096
-        else:
-            from .draft_config import PROFILE
-
-            rows, cols = PROFILE["vocab_size"], PROFILE["hidden_size"]
+        profile = MMFLASH_9B_PROFILE if draft_bytes == _DRAFT_BYTES_9B else PROFILE
+        rows, cols = profile["vocab_size"], profile["hidden_size"]
         if head == "mxfp8":
             return weights_bytes + mxfp8_packed_bytes(rows, cols)
         # NVFP4 keeps packed values, one E4M3 scale per 16 values and one FP32 gain.
         return weights_bytes + rows * (cols // 2 + cols // 16) + 4
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
-        return super(Qwen38DenseParameters, self._for_context(context)).manifest_parameters(context)
+        effective, normalized = self._normalize_context(context)
+        return super(Qwen38DenseParameters, effective).manifest_parameters(normalized)
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
-        return super(Qwen38DenseParameters, self._for_context(context)).reproduction_args(context)
+        effective, normalized = self._normalize_context(context)
+        return super(Qwen38DenseParameters, effective).reproduction_args(normalized)
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
-        return super(Qwen38DenseParameters, self._for_context(context)).to_dict(context)
+        effective, normalized = self._normalize_context(context)
+        return super(Qwen38DenseParameters, effective).to_dict(normalized)
 
     def status_parts(self, context: ParameterContext) -> list[str]:
-        return super(Qwen38DenseParameters, self._for_context(context)).status_parts(context)
+        effective, normalized = self._normalize_context(context)
+        return super(Qwen38DenseParameters, effective).status_parts(normalized)
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -606,8 +625,6 @@ def usage(prepared):
     return (RankUsage(prepared.memory_report["pages"], prepared.memory_report["free_device_bytes"]),)
 
 
-CANONICAL_27B_GEOMETRY = (5120, 64, 4, 256, 16, 48)
-CANONICAL_9B_GEOMETRY = (4096, 32, 4, 256, 16, 32)
 CANONICAL_4B_GEOMETRY = (2560, 32, 4, 256, 16, 32)
 CANONICAL_2B_GEOMETRY = (2048, 24, 2, 256, 16, 16)
 CANONICAL_08B_GEOMETRY = (1024, 24, 2, 256, 16, 16)
