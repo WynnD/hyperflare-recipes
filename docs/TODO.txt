@@ -13,8 +13,8 @@
 
 [ ] Qualify Qwen video input (`video_url` / `<|video_pad|>` token `248057`)
     via GPU core export (`ignition export`) and native `flare run` serving
-    across `qwen38`, `qwen4_35b`, `qwen38_dense`, `qwen35_dense`, and
-    `qwen35_08b`, including `--mixed-prefill` video prompts on dense cores.
+    across `qwen38`, `qwen4_35b`, `qwen38_dense`, `qwen35_9b`, `qwen35_dense`,
+    and `qwen35_08b`, including `--mixed-prefill` video prompts on dense cores.
     Remove once hardware GPU export and native video serving pass on SM120
     or SM121.
 

@@ -738,13 +738,50 @@ def test_mmflash_draft_checkpoint_cli_and_local_bypass(tmp_path, monkeypatch):
     with pytest.raises(UsageError, match="expected architectures"):
         preparation.resolve_parameters(model, wrong_arch_args, configuration)
 
-    wrong_geom_dir = tmp_path / "local-mmflash-bad-layers"
-    wrong_geom_dir.mkdir()
-    (wrong_geom_dir / "config.json").write_text(json.dumps({**MMFLASH_9B_CONFIG, "num_hidden_layers": 3}))
-    (wrong_geom_dir / "model.safetensors").write_bytes(b"")
-    wrong_geom_args = parse_args(["export", "qwen3.5-9b", "--draft-checkpoint", str(wrong_geom_dir)], recipes=recipes())
-    with pytest.raises(UsageError, match="disagrees with the budgeted 9B MMFlash profile"):
-        preparation.resolve_parameters(model, wrong_geom_args, configuration)
+    for bad_name, mutation in (
+        ("bad-layers", {"num_hidden_layers": 3}),
+        ("bad-block-size", {"block_size": 8}),
+        ("bad-sliding-window", {"sliding_window": 2048}),
+        ("bad-taps", {"dflash_config": {**MMFLASH_9B_CONFIG["dflash_config"], "target_layer_ids": [1, 8, 15, 22, 30]}}),
+    ):
+        wrong_geom_dir = tmp_path / f"local-mmflash-{bad_name}"
+        wrong_geom_dir.mkdir()
+        (wrong_geom_dir / "config.json").write_text(json.dumps({**MMFLASH_9B_CONFIG, **mutation}))
+        (wrong_geom_dir / "model.safetensors").write_bytes(b"")
+        wrong_geom_args = parse_args(["export", "qwen3.5-9b", "--draft-checkpoint", str(wrong_geom_dir)], recipes=recipes())
+        with pytest.raises(UsageError, match="disagrees with the budgeted 9B MMFlash profile"):
+            preparation.resolve_parameters(model, wrong_geom_args, configuration)
+
+    # --online-mxfp8 records draft_body_quantization="mxfp8" in DRAFT_WEIGHT scope for qwen3.5-9b,
+    # and omits it when speculation is disabled via --no-mtp.
+    from ignition.parameters import ParameterContext, ParameterScope
+
+    mxfp8_args = parse_args(["export", "qwen3.5-9b", "--online-mxfp8"], recipes=recipes())
+    mxfp8_params = preparation.resolve_parameters(model, mxfp8_args, configuration)
+    mxfp8_plan = preparation.derive(configuration, model, host, gpus="0", parameters=mxfp8_params)
+    mxfp8_ctx = ParameterContext(
+        recipe=model.recipe, checkpoint=model.checkpoint,
+        root=mxfp8_plan.parameters, defaults=model.recipe.parameters,
+        world_size=mxfp8_plan.world_size, gpus=mxfp8_plan.gpus,
+    )
+    assert (
+        "speculation.draft_body_quantization",
+        ParameterScope.DRAFT_WEIGHT,
+        "mxfp8",
+    ) in mxfp8_plan.parameters.manifest_parameters(mxfp8_ctx)
+
+    nomtp_mxfp8_args = parse_args(["export", "qwen3.5-9b", "--no-mtp", "--online-mxfp8"], recipes=recipes())
+    nomtp_mxfp8_params = preparation.resolve_parameters(model, nomtp_mxfp8_args, configuration)
+    nomtp_mxfp8_plan = preparation.derive(configuration, model, host, gpus="0", parameters=nomtp_mxfp8_params)
+    nomtp_mxfp8_ctx = ParameterContext(
+        recipe=model.recipe, checkpoint=model.checkpoint,
+        root=nomtp_mxfp8_plan.parameters, defaults=model.recipe.parameters,
+        world_size=nomtp_mxfp8_plan.world_size, gpus=nomtp_mxfp8_plan.gpus,
+    )
+    assert all(
+        key != "speculation.draft_body_quantization"
+        for key, _, _ in nomtp_mxfp8_plan.parameters.manifest_parameters(nomtp_mxfp8_ctx)
+    )
 
     # 27B rejects --speculative-method dflash and rejects a DFlashDraftModel --draft-checkpoint.
     model_27b = resolve("qwen3.8-27b")
