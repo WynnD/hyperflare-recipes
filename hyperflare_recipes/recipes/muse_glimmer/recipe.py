@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import json
 from pathlib import Path
 from types import MappingProxyType
@@ -14,7 +14,14 @@ from typing import Any
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, RecipeParameters, SpeculationParameters, VisionParameters
+from ignition.parameters import (
+    ParameterContext,
+    RecipeParameters,
+    SpeculationParameters,
+    VisionParameters,
+    explicit_flags_from_args,
+)
+from ignition.planning import SUPPORTED_CAPABILITIES
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import KvCacheDtypeParameters, NativeDenseActivationsParameters
@@ -25,6 +32,7 @@ from .config import (
     VISION_MAX_IMAGES,
     VISION_WIDTH,
 )
+from .exl3 import estimate_muse_glimmer_exl3_bytes
 
 # The planner adds the BF16 embedding expansion to the packed text weights.
 _TEXT_BYTES = 15_670_316_280
@@ -55,6 +63,10 @@ _FP8_TEXT_ONLY_PLAIN_RANKS = MappingProxyType({
     world: replace(costs, vision_bytes=0, vision_slot_bytes=0)
     for world, costs in _FP8_PLAIN_RANKS.items()
 })
+_EXL3_FP8_TEXT_ONLY_RANKS = MappingProxyType({1: _FP8_TEXT_ONLY_RANKS[1]})
+_EXL3_FP8_TEXT_ONLY_PLAIN_RANKS = MappingProxyType({1: _FP8_TEXT_ONLY_PLAIN_RANKS[1]})
+_AMPERE_CAPABILITIES = ((8, 0), (8, 6))
+_PREPARATION_CAPABILITIES = (*SUPPORTED_CAPABILITIES, *_AMPERE_CAPABILITIES)
 _FP8_TO_BF16_COSTS = {
     (60 << 20, 851_968): (100 << 20, 1_703_936),
     (30 << 20, 425_984): (50 << 20, 851_968),
@@ -81,6 +93,15 @@ def _glimmer_bf16_rank_costs(costs: Any, context: ParameterContext) -> tuple[int
 
 
 @dataclass(frozen=True)
+class MuseGlimmerExl3Checkpoint(Checkpoint):
+    """Muse Glimmer HF EXL3 MUL1 replacement checkpoint returned by ``inspect_replacement``."""
+
+
+def _is_exl3_checkpoint(checkpoint: Checkpoint | None) -> bool:
+    return isinstance(checkpoint, MuseGlimmerExl3Checkpoint)
+
+
+@dataclass(frozen=True)
 class MuseGlimmerParameters(RecipeParameters):
     kv_cache_dtype: KvCacheDtypeParameters = KvCacheDtypeParameters(
         dtype="fp8",
@@ -89,6 +110,80 @@ class MuseGlimmerParameters(RecipeParameters):
     )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     vision: VisionParameters = VisionParameters(separable_encoder=True)
+
+    def _for_context(self, context: ParameterContext | None) -> "MuseGlimmerParameters":
+        if (
+            context is not None
+            and _is_exl3_checkpoint(context.checkpoint)
+            and self.vision is not None
+            and not self.vision.language_model_only
+        ):
+            return replace(
+                self,
+                vision=replace(self.vision, language_model_only=True, image_concurrency=None),
+            )
+        return self
+
+    def resolve(
+        self, args: Any, configuration: Any, alias: str, context: ParameterContext
+    ) -> "MuseGlimmerParameters":
+        resolved = super().resolve(args, configuration, alias, context)
+        if _is_exl3_checkpoint(context.checkpoint) and resolved.vision is not None:
+            if (
+                resolved.vision.image_concurrency is not None
+                or "--image-concurrency" in explicit_flags_from_args(args)
+            ):
+                raise UsageError(
+                    f"{alias}: EXL3 Muse-Glimmer checkpoints are language-model-only; "
+                    "omit --image-concurrency or pass --language-model-only"
+                )
+            if not resolved.vision.language_model_only:
+                return replace(
+                    resolved,
+                    vision=replace(
+                        resolved.vision, language_model_only=True, image_concurrency=None
+                    ),
+                )
+        return resolved
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        has_ampere = bool(context.gpus and any(
+            gpu.capability in _AMPERE_CAPABILITIES for gpu in context.gpus
+        ))
+        if self.native_dense_activations.enabled:
+            if _is_exl3_checkpoint(context.checkpoint):
+                raise UsageError(
+                    "--native-dense-activations is not supported for Muse-Glimmer EXL3 checkpoints"
+                )
+            if has_ampere:
+                raise UsageError(
+                    "--native-dense-activations is not supported on Ampere (SM80/SM86) GPUs"
+                )
+        if _is_exl3_checkpoint(context.checkpoint):
+            if context.world_size is not None and context.world_size > 1:
+                raise UsageError(
+                    "Muse-Glimmer EXL3 checkpoints require TP=1 (world_size=1); "
+                    f"got --tensor-parallel {context.world_size}"
+                )
+            if self.vision is not None and not self.vision.language_model_only:
+                raise UsageError(
+                    "Muse-Glimmer EXL3 checkpoints currently support "
+                    "language-model-only (--language-model-only)"
+                )
+
+    def manifest_parameters(self, context: ParameterContext):
+        return super(MuseGlimmerParameters, self._for_context(context)).manifest_parameters(context)
+
+    def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
+        if (
+            _is_exl3_checkpoint(context.checkpoint)
+            and context.world_size == 1
+            and context.gpus
+            and min(gpu.total_bytes for gpu in context.gpus) <= (36 << 30)
+        ):
+            headroom_bytes = min(headroom_bytes, 384 << 20)
+        return super().adjust_headroom_bytes(headroom_bytes, context)
 
 
 def inspect_replacement(metadata, replacement):
@@ -99,6 +194,21 @@ def inspect_replacement(metadata, replacement):
         cfg = ModelConfig.from_dict(raw)
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
+    if cfg.is_exl3:
+        try:
+            estimate = estimate_muse_glimmer_exl3_bytes(metadata, raw_config=raw)
+        except ValueError as exc:
+            raise UsageError(str(exc)) from exc
+        base_fields = {field.name: getattr(replacement, field.name) for field in fields(Checkpoint)}
+        base_fields.update(
+            stored_bytes=estimate.total_stored_bytes,
+            device_bytes=estimate.backbone_bytes + _DRAFT_BYTES,
+            draft_bytes=_DRAFT_BYTES,
+            expansion_bytes=0,
+            ranks=_EXL3_FP8_TEXT_ONLY_RANKS,
+            plain_ranks=_EXL3_FP8_TEXT_ONLY_PLAIN_RANKS,
+        )
+        return MuseGlimmerExl3Checkpoint(**base_fields)
     has_vision = cfg.vision is not None
     return replace(
         replacement,
@@ -187,6 +297,7 @@ RECIPE = Recipe(
     sampling_defaults=SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64),
     prepare=prepare,
     usage=usage,
+    preparation_capabilities=_PREPARATION_CAPABILITIES,
     inspect_replacement=inspect_replacement,
     max_images=VISION_MAX_IMAGES,
     image_bytes=_IMAGE_SLOT_BYTES,

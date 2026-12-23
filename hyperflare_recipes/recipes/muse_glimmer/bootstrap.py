@@ -39,6 +39,7 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.progress import phase
 
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
+from hyperflare_recipes.components.exl3 import release_exl3_session_state
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
@@ -611,6 +612,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         pool.clear_for_preparation()
 
     try:
+        compile_kinds = (
+            ("prefill", "scored_prefill", "decode", "speculative", "vision")
+            if weights.config.is_exl3
+            else ("prefill", "scored_prefill", "decode", "resume", "speculative", "vision")
+        )
         graphs, compiled = capture_forwards(
             forwards,
             signatures,
@@ -626,7 +632,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             retain_graphs=config.retain_graphs,
             materialize=materialize,
             warmup_storage=core_storage,
-            compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative", "vision"),
+            compile_kinds=compile_kinds,
         )
     finally:
         scratch_pool.materialize()
@@ -734,6 +740,9 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             disposable.append(forward.decoder.scratch_tensors())
         if hasattr(forward, "encoder") and hasattr(forward.encoder, "scratch_tensors"):
             disposable.append(forward.encoder.scratch_tensors())
+    close_resources = tuple(c for c in (*channels, scoring) if c is not None)
+    if weights.config.is_exl3:
+        close_resources = (*close_resources, _Exl3SessionCleanup(session))
     return PreparedModel(
         rebuild_weights=declare_weights(
             weights,
@@ -781,8 +790,18 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             private_buffers,
             speculation,
         ),
-        close_resources=tuple(c for c in (*channels, scoring) if c is not None),
+        close_resources=close_resources,
     )
+
+
+class _Exl3SessionCleanup:
+    """Release session-scoped EXL3 scratch pools and helper references on model teardown."""
+
+    def __init__(self, session) -> None:
+        self.session = session
+
+    def close(self) -> None:
+        release_exl3_session_state(self.session)
 
 
 class _NullScratchPool:

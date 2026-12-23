@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import math
@@ -45,6 +46,7 @@ class ModelConfig:
     quantization: dict
     vision: dict | None = None
     draft: DraftConfig | None = None
+    is_exl3: bool = False
 
     @classmethod
     def load(cls, snapshot: str | Path) -> ModelConfig:
@@ -90,6 +92,18 @@ class ModelConfig:
             val = c.get(scalar)
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
                 raise ValueError(f"Muse-Glimmer requires positive finite {scalar}, got {val!r}")
+
+        quant_cfg = config.get("quantization_config")
+        if (
+            isinstance(quant_cfg, Mapping)
+            and str(quant_cfg.get("quant_method", "")).strip().lower() == "exl3"
+        ):
+            codebook = quant_cfg.get("codebook")
+            if codebook is not None and (
+                not isinstance(codebook, str) or codebook.strip().lower() != "mul1"
+            ):
+                raise ValueError(f"Muse-Glimmer EXL3 requires MUL1 codebook, got {codebook!r}")
+            return cls(text=c, quantization=dict(quant_cfg), vision=None, is_exl3=True)
 
         quant = quantized_layers(config)
         expected = {PREFIX + ".embed_tokens": "W4A16_NVFP4", "lm_head": "W4A16_NVFP4"}
@@ -157,7 +171,7 @@ class ModelConfig:
                     qname = f"{vbase}.{role}"
                     if qname in quant and quant[qname] != {"quant_algo": algo, "group_size": gsize}:
                         raise ValueError(f"{qname} requires ModelOpt {algo} with group size {gsize}")
-        return cls(text=c, quantization=quant, vision=vision)
+        return cls(text=c, quantization=quant, vision=vision, is_exl3=False)
 
     @property
     def layers(self) -> int:
@@ -189,5 +203,6 @@ class ModelConfig:
         )
 
     def vocabulary_partition(self, shard):
-        first, last = shard.padded_partition(self.vocabulary, alignment=64)
+        alignment = 128 if self.is_exl3 else 64
+        first, last = shard.padded_partition(self.vocabulary, alignment=alignment)
         return first, min(last, self.vocabulary), last - first

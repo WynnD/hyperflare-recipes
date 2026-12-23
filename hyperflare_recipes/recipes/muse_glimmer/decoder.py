@@ -20,6 +20,12 @@ from .attention import AttentionScratch, PreparedAttention
 from .model import decoder_layer, norm
 
 
+def _mlp_activation_mode(device: torch.device) -> str:
+    if device.type == "cuda" and torch.cuda.get_device_capability(device) < (12, 0):
+        return "a16"
+    return "quantized"
+
+
 @dataclass(frozen=True)
 class Scratch:
     embedding: torch.Tensor
@@ -125,6 +131,7 @@ class PreparedFeedForward(torch.nn.Module):
         workspace,
     ) -> None:
         super().__init__()
+        mlp_mode = _mlp_activation_mode(scratch.normalized.device)
         self.gate_up = prepare_projection(
             scratch.normalized,
             weights.mlp_gate_up,
@@ -132,7 +139,7 @@ class PreparedFeedForward(torch.nn.Module):
             session=session,
             name=name + ".gate_up",
             workspace=workspace,
-            activation_mode="quantized",
+            activation_mode=mlp_mode,
         ).functional(session=session)
         self.down_proj = prepare_projection(
             scratch.mlp_act,
@@ -141,7 +148,7 @@ class PreparedFeedForward(torch.nn.Module):
             session=session,
             name=name + ".down_proj",
             workspace=workspace,
-            activation_mode="quantized",
+            activation_mode=mlp_mode,
         ).functional(session=session)
         self.reduction = (
             None
