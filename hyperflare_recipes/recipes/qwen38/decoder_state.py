@@ -466,7 +466,7 @@ class PreparedResume:
                  local_logits=None, vocabulary_runtime=None, result_runtime=None, coordinator=None,
                  sampling_workspace=None, workspace=None, grammar_delivery=None,
                  dense_activation_mode: str = "auto"):
-        from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+        from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
         from ignition.components.sampling import PreparedSampling
 
         rows = sample_hidden.shape[0]
@@ -484,7 +484,7 @@ class PreparedResume:
             if lm_head_weight is None or isinstance(lm_head_weight, torch.Tensor):
                 self.projection = UnquantizedProjection(sample_hidden, lm_head_weight, logits, session=session, name=name)
             else:
-                self.projection = QuantizedProjection(sample_hidden, lm_head_weight, logits,
+                self.projection = prepare_projection(sample_hidden, lm_head_weight, logits,
                     session=session, name=name, activation_mode=dense_activation_mode, workspace=workspace)
         else:
             from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection

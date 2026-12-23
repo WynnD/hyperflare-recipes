@@ -256,8 +256,14 @@ class QwenWeightLoader(DirectWeightLoader):
         return "__exl3__" in (getattr(self, "quantization", None) or {})
 
     def linear_format(self, prefix):
-        if self.is_exl3 and f"{prefix}.trellis" in self._sources:
-            return "exl3"
+        if self.is_exl3:
+            if f"{prefix}.trellis" in self._sources:
+                return "exl3"
+            weight_name = f"{prefix}.weight"
+            if weight_name in self._sources:
+                import torch
+                if self._sources[weight_name].dtype in (torch.float16, torch.bfloat16):
+                    return "bfloat16"
         return super().linear_format(prefix)
 
     def load_tensor(self, name: str, *, dtype=None, extent=None, temporary=False):
@@ -277,7 +283,9 @@ class QwenWeightLoader(DirectWeightLoader):
         stage = torch.empty(tuple(source.shape), dtype=torch.float16, device=self.device)
         self._copy(stage, source, numeric=False)
         self._session.flush()
-        dest = (torch.empty if temporary else persistent_empty)(tuple(stage.shape), target_dtype, self.device)
+        dest = (torch.empty if temporary else persistent_empty)(
+            tuple(stage.shape), dtype=target_dtype, device=self.device
+        )
         dest.copy_(stage)
         if not temporary:
             record_numeric_tensor(dest)
@@ -320,7 +328,9 @@ class QwenWeightLoader(DirectWeightLoader):
                 stages.append(stage)
             self._session.flush()
             for (index, _), stage in zip(casts, stages, strict=True):
-                dest = (torch.empty if temporary else persistent_empty)(tuple(stage.shape), torch.bfloat16, self.device)
+                dest = (torch.empty if temporary else persistent_empty)(
+                    tuple(stage.shape), dtype=torch.bfloat16, device=self.device
+                )
                 dest.copy_(stage)
                 if not temporary:
                     record_numeric_tensor(dest)
@@ -392,12 +402,12 @@ class QwenWeightLoader(DirectWeightLoader):
             stage = torch.empty(tuple(view.shape), dtype=torch.float16, device=self.device)
             self._copy(stage, view, numeric=False)
             self._session.flush()
-            dest = alloc(tuple(view.shape), target_dtype, self.device)
+            dest = alloc(tuple(view.shape), dtype=target_dtype, device=self.device)
             dest.copy_(stage)
             if not temporary:
                 record_numeric_tensor(dest)
             return dest
-        dest = alloc(tuple(view.shape), target_dtype, self.device)
+        dest = alloc(tuple(view.shape), dtype=target_dtype, device=self.device)
         self._copy(dest, view, numeric=not temporary)
         self._session.flush()
         return dest
@@ -570,7 +580,7 @@ class QwenWeightLoader(DirectWeightLoader):
                 value = value.to(dtype)
             return value if temporary else value.contiguous()
         destination = (torch.empty if temporary else persistent_empty)(
-            tuple(source.shape), dtype, self.device
+            tuple(source.shape), dtype=dtype, device=self.device
         )
         self._copy(destination, source, numeric=not temporary)
         self._session.flush()

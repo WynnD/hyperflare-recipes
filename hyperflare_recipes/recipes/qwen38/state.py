@@ -43,6 +43,7 @@ class HybridStateLayout(StateLayout):
         world_size: int = 1,
         draft_config=None,
         geometry: QwenGeometry = QWEN38_GEOMETRY,
+        kv_dtype: torch.dtype = torch.float8_e4m3fn,
     ) -> HybridStateLayout:
         if type(speculative_tokens) is not int or not 0 <= speculative_tokens <= 7:
             raise ValueError("hybrid state supports zero through seven speculative tokens")
@@ -67,7 +68,7 @@ class HybridStateLayout(StateLayout):
 
         qsa_geometry = qsa.cache_requirements(
             main_page_size=64, position_axes=3, kv_heads=max(1, g.num_key_value_heads // world_size),
-            max_speculative_tokens=speculative_tokens, kv_dtype=torch.float8_e4m3fn,
+            max_speculative_tokens=speculative_tokens, kv_dtype=kv_dtype,
         )
         for layer in g.qsa_layers:
             add(f"qsa.{layer}.raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
@@ -132,7 +133,8 @@ class HybridStatePool(StateStorage):
     @classmethod
     def allocate(cls, slots: int, device, *, speculative_tokens: int = 0, world_size: int = 1,
                  storage=None, backed_slots: int | None = None, maximum_rows: int | None = None,
-                 draft_config=None, geometry: QwenGeometry = QWEN38_GEOMETRY) -> HybridStatePool:
+                 draft_config=None, geometry: QwenGeometry = QWEN38_GEOMETRY,
+                 kv_dtype: torch.dtype | None = None) -> HybridStatePool:
         if type(slots) is not int or slots < 2:
             raise ValueError("hybrid state requires null and live slots")
         backed_slots = slots if backed_slots is None else backed_slots
@@ -140,9 +142,16 @@ class HybridStatePool(StateStorage):
             raise ValueError("backed state slots must include null and live slots within the virtual extent")
         if backed_slots != slots and storage is None:
             raise ValueError("partial state backing requires core storage")
+        resolved_device = torch.device(device)
+        if kv_dtype is None:
+            kv_dtype = (
+                torch.bfloat16
+                if resolved_device.type == "cuda" and torch.cuda.get_device_capability(resolved_device) < (8, 9)
+                else torch.float8_e4m3fn
+            )
         layout = HybridStateLayout.build(
             speculative_tokens=speculative_tokens, world_size=world_size,
-            draft_config=draft_config, geometry=geometry,
+            draft_config=draft_config, geometry=geometry, kv_dtype=kv_dtype,
         )
         backing = (torch.zeros((slots, layout.row_bytes), dtype=torch.uint8, device=device) if storage is None else
             storage.device_allocate(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple
@@ -56,12 +57,16 @@ from hyperflare_recipes.recipes.qwen38.checkpoint import (
     serving_context,
 )
 from ignition.preparation.capture import capture_forwards
+from ignition.preparation.compile_pool import worker_device_bytes_override
 from .contract import prepare as prepare_contract
 from ignition.preparation.contract import history_region
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.execution import GraphSignature
-from ignition.preparation.host_memory import device_memory_info
+from ignition.preparation.host_memory import (
+    device_memory_info,
+    tuning_growth_bytes_override,
+)
 from ignition.preparation.deferred import deferred_mode
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from hyperflare_recipes.components.image_specs import QWEN38_IMAGE_SPEC, QWEN4_IMAGE_SPEC, QWEN_VIDEO_SPEC
@@ -466,26 +471,44 @@ def _validate_rotary_context(text_config, context: int, device: torch.device,
 
 
 def _qwen4_template_asset(source: bytes) -> dict[str, str]:
-    """Convert Qwen4's chat template for Helios MiniJinja by dropping generation tags and marking turn boundaries."""
-    opening, closing = b"{%- generation -%}", b"{%- endgeneration -%}"
-    if opening in source or closing in source:
-        if source.count(opening) != 1 or source.count(closing) != 1:
-            raise ValueError("Qwen4 chat template must contain balanced generation span tags")
-        source = source.replace(opening, b"").replace(closing, b"")
+    """Convert Qwen3.8/Qwen4 chat templates for Helios MiniJinja by dropping generation tags and marking turn boundaries."""
+    for opening, closing in (
+        (b"{%- generation -%}", b"{%- endgeneration -%}"),
+        (b"{%- generation %}", b"{%- endgeneration %}"),
+    ):
+        if opening in source or closing in source:
+            if source.count(opening) != 1 or source.count(closing) != 1:
+                raise ValueError("Qwen chat template must contain balanced generation span tags")
+            source = source.replace(opening, b"").replace(closing, b"")
     system_end = b"{{- '<|im_end|>\\n' -}}"
-    if system_end not in source:
-        raise ValueError("Qwen4 chat template missing system header end marker")
-    first_pos = source.index(system_end) + len(system_end)
+    ns_anchor = b"{%- set ns = namespace("
+    if system_end in source:
+        first_pos = source.index(system_end) + len(system_end)
+    elif ns_anchor in source:
+        first_pos = source.index(ns_anchor)
+    else:
+        raise ValueError("Qwen chat template missing system header end marker")
     source = source[:first_pos] + b"{%- mark -%}" + source[first_pos:]
-    loop_anchor = b"{%- for message in messages -%}"
-    if loop_anchor not in source:
-        raise ValueError("Qwen4 chat template missing message render loop")
+    loop_anchor = next(
+        (tok for tok in (b"{%- for message in messages -%}", b"{%- for message in messages %}") if tok in source),
+        None,
+    )
+    if loop_anchor is None:
+        raise ValueError("Qwen chat template missing message render loop")
     loop_start = source.index(loop_anchor)
-    add_gen = b"{%- if add_generation_prompt -%}"
-    if add_gen not in source[loop_start:]:
-        raise ValueError("Qwen4 chat template missing add_generation_prompt block")
+    add_gen = next(
+        (tok for tok in (b"{%- if add_generation_prompt -%}", b"{%- if add_generation_prompt %}") if tok in source[loop_start:]),
+        None,
+    )
+    if add_gen is None:
+        raise ValueError("Qwen chat template missing add_generation_prompt block")
     add_gen_pos = source.index(add_gen, loop_start)
-    endfor = b"{%- endfor -%}"
+    endfor = next(
+        (tok for tok in (b"{%- endfor -%}", b"{%- endfor %}") if tok in source[loop_start:add_gen_pos]),
+        None,
+    )
+    if endfor is None:
+        raise ValueError("Qwen chat template missing message loop endfor marker")
     endfor_pos = source.rindex(endfor, loop_start, add_gen_pos)
     source = source[:endfor_pos] + b"{%- mark -%}" + source[endfor_pos:]
     return {"text": source.decode("utf-8"), "sha256": hashlib.sha256(source).hexdigest()}
@@ -1047,9 +1070,14 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
     try:
         with phase(progress, "Allocate model state"):
             speculative_tokens = 7 if config.mtp else 0
+            qsa_kv_dtype = (
+                torch.bfloat16
+                if device.type == "cuda" and torch.cuda.get_device_capability(device) < (8, 9)
+                else torch.float8_e4m3fn
+            )
             layout = HybridStateLayout.build(
                 speculative_tokens=speculative_tokens, world_size=shard.world_size,
-                draft_config=draft_config, geometry=g,
+                draft_config=draft_config, geometry=g, kv_dtype=qsa_kv_dtype,
             )
             snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
             slots = config.request_capacity
@@ -1060,7 +1088,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 speculative_tokens=speculative_tokens, world_size=shard.world_size, storage=core_storage,
                 backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
                 maximum_rows=state_maximum,
-                draft_config=draft_config, geometry=g)
+                draft_config=draft_config, geometry=g, kv_dtype=qsa_kv_dtype)
             register_benchmark_state(
                 session, next(iter(state.gdn.values())).recurrent,
                 storage=state.backing, restore=state.reset_for_preparation,
@@ -1367,7 +1395,17 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             mixed_owner.scratch = mixed_owner.sampling_workspace = None
         session.register_scratch(workspaces)
         transient_tune = transient_storage_context(core_storage)
-        with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
+        is_exl3_checkpoint = "__exl3__" in (getattr(manifest, "quantized_layers", None) or {})
+        low_vram_exl3 = (
+            is_exl3_checkpoint
+            and device.type == "cuda"
+            and not torch.cuda.get_device_properties(device).is_integrated
+            and int(torch.cuda.get_device_properties(device).total_memory) <= (36 << 30)
+        )
+        if low_vram_exl3:
+            torch.cuda.empty_cache()
+        growth_scope = tuning_growth_bytes_override(256 << 20) if low_vram_exl3 else nullcontext()
+        with phase(progress, "Prepare and tune kernels") as stage, transient_tune, growth_scope:
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
         workspaces.release_preparation()
         scratch = s = None
@@ -1382,11 +1420,15 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         def capture_catalog(*, compile_decoder, materialize=None, label="Prepare serving graphs"):
             from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
-            captured, compiled = capture_forwards(functions, signatures, session=session, device=device,
-                stream=stream, pool=graph_pool, compile_decoder=compile_decoder, materialize=materialize,
-                progress=progress, label=label, cache_root=config.kernel_cache,
-                collective=collective, coordinator=coordinator, retain_graphs=config.retain_graphs,
-                warmup_storage=core_storage, compile_options=pdl_compile_options(device))
+            if low_vram_exl3:
+                torch.cuda.empty_cache()
+            compile_scope = worker_device_bytes_override(256 << 20) if low_vram_exl3 else nullcontext()
+            with compile_scope:
+                captured, compiled = capture_forwards(functions, signatures, session=session, device=device,
+                    stream=stream, pool=graph_pool, compile_decoder=compile_decoder, materialize=materialize,
+                    progress=progress, label=label, cache_root=config.kernel_cache,
+                    collective=collective, coordinator=coordinator, retain_graphs=config.retain_graphs,
+                    warmup_storage=core_storage, compile_options=pdl_compile_options(device))
             graphs.update(captured)
             compiled_functions.clear()
             compiled_functions.update(compiled)
@@ -1401,7 +1443,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             if speculation is not None:
                 speculation.rebind_pages_for_preparation(pages)
 
-        if compile_decoder:
+        effective_compile_decoder = compile_decoder and not is_exl3_checkpoint
+        if effective_compile_decoder:
             from b12x.preparation import compile_only_launches
 
             mode = deferred_mode()
@@ -1429,7 +1472,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                         owner.rebind_pages_for_preparation(final_cache)
                 state.memory_capacity[1] = page_capacity
 
-        capture_catalog(compile_decoder=compile_decoder, materialize=materialize_cache)
+        capture_catalog(compile_decoder=effective_compile_decoder, materialize=materialize_cache)
         tiered_export = tiered.export_kwargs(
             stream=stream, graph_pool=graph_pool, core_storage=core_storage,
             serving_graph_names=tuple(graphs.keys()),

@@ -1362,6 +1362,7 @@ class PreparedEXL3RoutedExperts:
         topk_weights: torch.Tensor | None = None,
         *,
         output: torch.Tensor | None = None,
+        num_valid_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x = self.hidden if hidden is None else hidden
         ids = self.topk_ids if topk_ids is None else topk_ids
@@ -1936,6 +1937,7 @@ class PreparedEXL3SwiGLURoutedExperts:
         topk_weights: torch.Tensor | None = None,
         *,
         output: torch.Tensor | None = None,
+        num_valid_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x = self.hidden if hidden is None else hidden
         ids = self.topk_ids if topk_ids is None else topk_ids
@@ -1996,6 +1998,12 @@ class PreparedEXL3SwiGLURoutedExperts:
         if self._views_stale():
             self._finalize()
 
+        # Padded rows beyond num_valid_tokens carry expert id -1 and weight 0.0
+        # from PreparedRouter; keep -1 intact for pack_topk_routes_by_expert so
+        # W4A16 GEMMs skip padded routes, while clamping ids >= 0 for sign/trellis
+        # gather kernels to prevent negative-index OOB reads.
+        safe_ids = ids.clamp(min=0) if num_valid_tokens is not None else ids
+
         if self._use_small_m:
             from b12x.moe._shared.kernels.exl3_small_m_moe import run_exl3_small_m_swiglu_moe
 
@@ -2011,7 +2019,7 @@ class PreparedEXL3SwiGLURoutedExperts:
                 w_down_suh=self.weights.down_suh,
                 w_down_trellis=self.weights.down_trellis,
                 w_down_svh=self.weights.down_svh,
-                topk_ids=ids,
+                topk_ids=safe_ids,
                 topk_weights=wts,
                 w2_in=self._down_in,
                 partials=self._small_m_partials,
@@ -2057,7 +2065,7 @@ class PreparedEXL3SwiGLURoutedExperts:
         p_down_in = make_ptr(cutlass.Float16, self._down_in.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
         p_down_out = make_ptr(cutlass.Float16, self._down_out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
 
-        had_r_128_expert_pre(x, self._pre_in, self.weights.gate_suh, ids)
+        had_r_128_expert_pre(x, self._pre_in, self.weights.gate_suh, safe_ids)
         self._gate_launch.kernel.compiled(
             p_pre,
             p_pre,
@@ -2076,7 +2084,7 @@ class PreparedEXL3SwiGLURoutedExperts:
             self._gate_grid_x,
             stream,
         )
-        had_r_128_expert_pre(x, self._pre_in, self.weights.up_suh, ids)
+        had_r_128_expert_pre(x, self._pre_in, self.weights.up_suh, safe_ids)
         self._up_launch.kernel.compiled(
             p_pre,
             p_pre,
@@ -2101,7 +2109,7 @@ class PreparedEXL3SwiGLURoutedExperts:
             self.weights.gate_svh,
             self.weights.up_svh,
             self.weights.down_suh,
-            ids,
+            safe_ids,
             self._down_in,
         )
         self._down_launch.kernel.compiled(
@@ -2122,7 +2130,7 @@ class PreparedEXL3SwiGLURoutedExperts:
             self._down_grid_x,
             stream,
         )
-        had_r_128_expert_post_reduce(self._down_out, dst, self.weights.down_svh, ids, wts)
+        had_r_128_expert_post_reduce(self._down_out, dst, self.weights.down_svh, safe_ids, wts)
         return dst
 
 

@@ -192,9 +192,9 @@ class ModelWeights:
                 for temporary in (False, True):
                     selected = tuple(name for name in names
                         if (packed and name in ("input_mix_weight_down", "block_inject_weight")) == temporary)
-                if selected:
-                    parameters(tuple(f"{prefix}.{name}.weight" for name in selected),
-                               tuple(extents.get(f"{name}.weight") for name in selected), temporary=temporary)
+                    if selected:
+                        parameters(tuple(f"{prefix}.{name}.weight" for name in selected),
+                                   tuple(extents.get(f"{name}.weight") for name in selected), temporary=temporary)
                 packed_down_projection(tree.get_submodule(prefix))
 
             embed_tokens = None
