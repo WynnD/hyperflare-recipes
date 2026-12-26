@@ -315,7 +315,6 @@ def _wide_write_read_rms_norm_kernel(
     WRITE: tl.constexpr,
     EXTRA_UPDATE: tl.constexpr,
     WRITE_SCALE_ROWS: tl.constexpr = True,
-    STORE_STREAMS: tl.constexpr = True,
     ENABLE_PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -380,8 +379,7 @@ def _wide_write_read_rms_norm_kernel(
                 write = tl.sigmoid(w_logit) * 2.0
                 retention = tl.fma(tl.sigmoid(-ret_logit), -max_forget, 1.0)
             x = tl.fma(update, write, x.to(tl.float32) * retention).to(x.dtype)
-            if STORE_STREAMS:
-                tl.store(out_base + s * new_streams_stream_stride + cols, x, mask=mask)
+            tl.store(out_base + s * new_streams_stream_stride + cols, x, mask=mask)
         if NUM_STREAMS == 3:
             factor1 = f1_0 if s == 0 else (f1_1 if s == 1 else f1_2)
         else:
@@ -585,7 +583,6 @@ def _launch_fused_wide(
     max_forget: float = 0.1,
     out_streams: torch.Tensor | None = None,
     write_scale_rows: bool = True,
-    store_streams: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -622,12 +619,11 @@ def _launch_fused_wide(
             raise ValueError(f"update must have shape {(tokens, hidden)} with stride(-1)==1")
         if extra_update is not None and (extra_update.shape != (tokens, hidden) or extra_update.stride(1) != 1):
             raise ValueError(f"extra_update must have shape {(tokens, hidden)} with stride(-1)==1")
-        if store_streams:
-            new_streams = (
-                torch.empty((tokens, num_streams, hidden), dtype=streams.dtype, device=streams.device)
-                if out_streams is None
-                else out_streams
-            )
+        new_streams = (
+            torch.empty((tokens, num_streams, hidden), dtype=streams.dtype, device=streams.device)
+            if out_streams is None
+            else out_streams
+        )
 
     res_out_1: torch.Tensor | None = None
     if store_normed_1:
@@ -657,22 +653,18 @@ def _launch_fused_wide(
         return new_streams, res_out_1, res_mx_1, res_out_2, res_mx_2
 
     if not streams.is_cuda:
-        read_streams = new_streams
         if write:
             assert update is not None and write_logit is not None and retention_logit is not None
-            read_streams = write_stream(
+            new_streams = write_stream(
                 streams, update, write_logit, retention_logit,
-                max_forget=max_forget, extra_update=extra_update,
-                out=new_streams if store_streams else None,
+                max_forget=max_forget, extra_update=extra_update, out=new_streams,
             )
-            if store_streams:
-                new_streams = read_streams
         if emit_mxfp8_1 or (read2 and emit_mxfp8_2):
             raise RuntimeError("Fused MXFP8 activation emission requires a CUDA device")
 
         def _cpu_read_norm(r_logit: torch.Tensor, w: torch.Tensor, eps: float, dst: torch.Tensor) -> None:
-            factors = torch.sigmoid(r_logit.float()).to(read_streams.dtype).view(1, num_streams, 1)
-            mix = (read_streams * factors).sum(dim=1).to(w.dtype).float()
+            factors = torch.sigmoid(r_logit.float()).to(new_streams.dtype).view(1, num_streams, 1)
+            mix = (new_streams * factors).sum(dim=1).to(w.dtype).float()
             inv = torch.rsqrt(mix.square().mean(dim=-1, keepdim=True) + eps)
             dst.copy_((mix * inv * w.float()).to(w.dtype))
 
@@ -741,7 +733,6 @@ def _launch_fused_wide(
         WRITE=write,
         EXTRA_UPDATE=extra_update is not None,
         WRITE_SCALE_ROWS=bool(write_scale_rows),
-        STORE_STREAMS=bool(store_streams),
         ENABLE_PDL=use_pdl,
         num_warps=_num_warps_for_block(block_size, tokens),
         enable_fp_fusion=False,
@@ -837,7 +828,6 @@ def write_and_dual_read_norm(
     out_2: torch.Tensor | None = None,
     mxfp8_out_2: MXFP8Activation | None = None,
     write_scale_rows: bool = True,
-    store_streams: bool = True,
 ) -> tuple[
     torch.Tensor,
     tuple[torch.Tensor | None, MXFP8Activation | None],
@@ -875,7 +865,6 @@ def write_and_dual_read_norm(
         max_forget=max_forget,
         out_streams=out_streams,
         write_scale_rows=write_scale_rows,
-        store_streams=store_streams,
     )
     second = (res_out_2, res_mx_2) if read_logit_2 is not None else None
     return new_streams, (res_out_1, res_mx_1), second
@@ -904,7 +893,6 @@ class PreparedWideWriteDualRead:
         store_normed_2: bool = True,
         emit_mxfp8_2: bool = False,
         write_scale_rows: bool = True,
-        store_streams: bool = True,
     ) -> None:
         tokens, num_streams, hidden, row_stride, stream_stride = _validate_streams(streams)
         self.tokens = tokens
@@ -921,7 +909,6 @@ class PreparedWideWriteDualRead:
         self.store_normed_2 = bool(self.read2 and store_normed_2)
         self.emit_mxfp8_2 = bool(self.read2 and emit_mxfp8_2)
         self.write_scale_rows = bool(write_scale_rows)
-        self.store_streams = bool(store_streams)
 
         self.read_logit_1 = read_logit_1.contiguous()
         self.norm_weight_1 = norm_weight_1.contiguous()
@@ -948,7 +935,6 @@ class PreparedWideWriteDualRead:
             WRITE=self.write,
             EXTRA_UPDATE=self.extra_update,
             WRITE_SCALE_ROWS=self.write_scale_rows,
-            STORE_STREAMS=self.store_streams,
             ENABLE_PDL=use_pdl,
             num_warps=_num_warps_for_block(block_size, tokens),
             enable_fp_fusion=False,
@@ -964,7 +950,7 @@ class PreparedWideWriteDualRead:
         mx2 = allocate_mxfp8_activation(tokens, hidden, dev) if self.emit_mxfp8_2 else None
         upd = streams if update is None else update
         ext = streams if extra_update is None else extra_update
-        new_s = torch.empty_like(streams) if (self.write and self.store_streams) else streams
+        new_s = torch.empty_like(streams) if self.write else streams
         warm_args = (
             streams,
             self.read_logit_1,
@@ -1018,7 +1004,7 @@ class PreparedWideWriteDualRead:
         dev = streams.device
         new_s = (
             (torch.empty_like(streams) if out_streams is None else out_streams)
-            if (self.write and self.store_streams)
+            if self.write
             else streams
         )
         res_out_1 = (

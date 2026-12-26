@@ -1189,7 +1189,6 @@ class PreparedMistral5Decoder:
                 store_normed_2=True,
                 emit_mxfp8_2=False,
                 write_scale_rows=False,
-                store_streams=(idx + 1 < num_blocks),
             )
             prepared_blocks.append(
                 _PreparedBlock(

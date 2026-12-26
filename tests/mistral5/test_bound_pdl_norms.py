@@ -62,8 +62,8 @@ def test_clamped_relu2_launch_config_scales_for_small_m(
 
 
 @pytest.mark.parametrize("pdl_supported", [False, True])
-def test_prepared_wide_write_dual_read_wires_pdl_and_store_flags(monkeypatch, pdl_supported: bool) -> None:
-    """PreparedWideWriteDualRead propagates WRITE_SCALE_ROWS, STORE_STREAMS, ENABLE_PDL, and launch_pdl."""
+def test_prepared_wide_write_dual_read_wires_pdl_and_scale_rows_flag(monkeypatch, pdl_supported: bool) -> None:
+    """PreparedWideWriteDualRead propagates WRITE_SCALE_ROWS, ENABLE_PDL, and launch_pdl."""
     seen: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
     def fake_prepare_triton(_kernel, args, _grid, **options):
@@ -87,15 +87,13 @@ def test_prepared_wide_write_dual_read_wires_pdl_and_store_flags(monkeypatch, pd
         retention_logit=logits,
         emit_mxfp8_1=True,
         write_scale_rows=False,
-        store_streams=False,
     )
     warm_args, warm_opts = seen[-1]
-    assert warm_args[17] is streams
+    assert warm_args[17] is not streams
+    assert warm_args[17].shape == streams.shape
     assert pw.options["WRITE_SCALE_ROWS"] is False
-    assert pw.options["STORE_STREAMS"] is False
     assert pw.options["ENABLE_PDL"] is pdl_supported
     assert warm_opts["WRITE_SCALE_ROWS"] is False
-    assert warm_opts["STORE_STREAMS"] is False
     assert warm_opts["ENABLE_PDL"] is pdl_supported
     if pdl_supported:
         assert pw.options["launch_pdl"] is True
@@ -105,36 +103,11 @@ def test_prepared_wide_write_dual_read_wires_pdl_and_store_flags(monkeypatch, pd
         assert "launch_pdl" not in warm_opts
 
 
-def test_prepared_wide_write_dual_read_cpu_store_streams_false_leaves_input_untouched() -> None:
-    """On CPU, write_and_dual_read_norm(store_streams=False) computes readout from updated values without writing streams."""
-    torch.manual_seed(0)
-    streams = torch.randn((4, 3, 64), dtype=torch.bfloat16)
-    original = streams.clone()
-    update = torch.randn((4, 64), dtype=torch.bfloat16)
-    w_logit = torch.randn((3,), dtype=torch.float32)
-    ret_logit = torch.randn((3,), dtype=torch.float32)
-    r_logit = torch.randn((3,), dtype=torch.float32)
-    norm_w = torch.randn((64,), dtype=torch.bfloat16)
-
-    _, (ref_out, _), _ = m5_wide.write_and_dual_read_norm(
-        streams, update, w_logit, ret_logit, r_logit, norm_w, store_streams=True
-    )
-    sentinel = torch.full_like(streams, -3.5)
-    out_s, (no_store_out, _), _ = m5_wide.write_and_dual_read_norm(
-        streams, update, w_logit, ret_logit, r_logit, norm_w, out_streams=sentinel, store_streams=False
-    )
-    assert out_s is streams
-    assert torch.equal(streams, original)
-    assert torch.equal(sentinel, torch.full_like(streams, -3.5))
-    assert ref_out is not None and no_store_out is not None
-    assert torch.equal(no_store_out, ref_out)
-
-
 @pytest.mark.parametrize("pdl_supported", [False, True])
-def test_decoder_wires_store_streams_false_on_final_block_and_pdl_options(
+def test_decoder_wires_write_scale_rows_false_and_pdl_options(
     monkeypatch, pdl_supported: bool
 ) -> None:
-    """PreparedMistral5Decoder disables scale_rows writes on all transitions, disables store_streams on the last block, and gates PDL."""
+    """PreparedMistral5Decoder disables scale_rows writes on all transitions, keeps full stream stores, and gates PDL."""
     from ignition.preparation.scratch import ScratchArena
 
     tokens = 4
@@ -339,13 +312,7 @@ def test_decoder_wires_store_streams_false_on_final_block_and_pdl_options(
     # Every PreparedWideWriteDualRead call skips dead scale_rows stores.
     assert wide_calls
     assert all(call.get("write_scale_rows") is False for call in wide_calls)
-
-    # End-of-block transitions store streams on all blocks except the final block.
-    end_calls = [b.end_write_next_read for b in dec.blocks]
-    assert len(end_calls) == len(cfg.blocks)
-    for b_end in end_calls[:-1]:
-        assert b_end.store_streams is True
-    assert end_calls[-1].store_streams is False
+    assert len(dec.blocks) == len(cfg.blocks)
 
     # _expand_embedding_kernel and _gather_rows_bf16_kernel gate ENABLE_PDL / launch_pdl on supports_triton_pdl.
     assert len(triton_calls) == 2
@@ -718,8 +685,8 @@ _CUDA_SKIP = pytest.mark.skipif(
 
 
 @_CUDA_SKIP
-def test_wide_residual_pdl_store_streams_and_write_scale_rows_parity_cuda() -> None:
-    """PreparedWideWriteDualRead matches full stores when store_streams=False and write_scale_rows=False."""
+def test_wide_residual_pdl_write_scale_rows_parity_cuda() -> None:
+    """PreparedWideWriteDualRead matches full stores when write_scale_rows=False and preserves updated streams."""
     dev = torch.device("cuda:0")
     torch.manual_seed(0)
     tokens, num_streams, hidden = 37, 3, 256
@@ -737,7 +704,7 @@ def test_wide_residual_pdl_store_streams_and_write_scale_rows_parity_cuda() -> N
         streams, r1, w1,
         update=update, extra_update=extra, write_logit=wl, retention_logit=retl,
         emit_mxfp8_1=True, read_logit_2=r2, norm_weight_2=w2,
-        write_scale_rows=True, store_streams=True,
+        write_scale_rows=True,
     )
     ref_s, (ref_o1, ref_mx1), ref_sec = ref(streams, update, extra_update=extra)
     assert ref_o1 is not None and ref_mx1 is not None and ref_sec is not None
@@ -746,18 +713,18 @@ def test_wide_residual_pdl_store_streams_and_write_scale_rows_parity_cuda() -> N
         streams, r1, w1,
         update=update, extra_update=extra, write_logit=wl, retention_logit=retl,
         emit_mxfp8_1=True, read_logit_2=r2, norm_weight_2=w2,
-        write_scale_rows=False, store_streams=False,
+        write_scale_rows=False,
     )
-    sentinel_streams = torch.full_like(streams, -5.25)
+    out_streams_dst = torch.empty_like(streams)
     mx_dst = m5_wide.allocate_mxfp8_activation(tokens, hidden, dev)
     mx_dst.scale_rows.fill_(0xA5)
     out_s, (opt_o1, opt_mx1), opt_sec = opt(
-        streams, update, extra_update=extra, out_streams=sentinel_streams, mxfp8_out_1=mx_dst
+        streams, update, extra_update=extra, out_streams=out_streams_dst, mxfp8_out_1=mx_dst
     )
     torch.cuda.synchronize()
 
-    assert out_s is streams
-    assert torch.equal(sentinel_streams, torch.full_like(streams, -5.25))
+    assert out_s is out_streams_dst
+    assert torch.equal(out_s, ref_s)
     assert opt_o1 is not None and opt_mx1 is not None and opt_sec is not None
     assert torch.equal(opt_o1, ref_o1)
     assert torch.equal(opt_sec[0], ref_sec[0])
