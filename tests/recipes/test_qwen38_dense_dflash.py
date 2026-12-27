@@ -792,6 +792,13 @@ def test_mmflash_draft_checkpoint_cli_and_local_bypass(tmp_path, monkeypatch):
     with pytest.raises(UsageError, match="expected architectures"):
         preparation.resolve_parameters(model_27b, wrong_27b_args, configuration)
 
+    # Unknown or missing expected_method fails closed during local draft validation.
+    from hyperflare_recipes.recipes.qwen38_dense.recipe import _validate_local_draft_checkpoint
+
+    for bad_method in (None, "unknown"):
+        with pytest.raises(UsageError, match="unsupported speculative method"):
+            _validate_local_draft_checkpoint(draft_dir, bad_method)
+
     # prepare() uses local --draft-checkpoint without calling snapshot_download.
     captured = []
     monkeypatch.setattr(

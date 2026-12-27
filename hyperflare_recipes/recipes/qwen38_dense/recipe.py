@@ -123,9 +123,15 @@ VISION_BYTES_9B = VISION_TOWER_BYTES_9B + VISION_INPUT_BYTES
 _GRAPH_BYTES = 4 << 30
 # Five DFlash2 layers each store key and value FP8 KV rings of [2048, 8, 128].
 _DRAFT_CONTEXT_REGION_BYTES_27B = (2048 * 8 * 128,) * 10
+_PAGE_TOKENS = 128
 # Five full-attention MMFlash draft layers each store paged FP8 KV of [128, 8, 128] per page.
-_MMFLASH_PAGE_BYTES = 5 * 2 * 128 * 8 * 128
-_MMFLASH_PARTIAL_REGION_BYTES = (128 * 8 * 128,) * 10
+_MMFLASH_KV_PLANES = MMFLASH_9B_PROFILE["num_hidden_layers"] * 2
+_MMFLASH_PLANE_BYTES = (
+    _PAGE_TOKENS * MMFLASH_9B_PROFILE["num_key_value_heads"] * MMFLASH_9B_PROFILE["head_dim"]
+)
+_MMFLASH_PAGE_BYTES = _MMFLASH_KV_PLANES * _MMFLASH_PLANE_BYTES
+_MMFLASH_PARTIAL_REGION_BYTES = (_MMFLASH_PLANE_BYTES,) * _MMFLASH_KV_PLANES
+_MMFLASH_DEFAULT_DRAFT_TOKENS = MMFLASH_9B_PROFILE["block_size"] - 1
 
 _2B_RANKS = MappingProxyType({1: RankCosts(
     20_328_704, 786_432, _GRAPH_BYTES,
@@ -222,7 +228,9 @@ def _validate_local_draft_checkpoint(path: Path, expected_method: str | None) ->
         required = {**PROFILE, "use_sliding_window": True}
         profile_label = "27B DFlash2 profile"
     else:
-        return
+        raise UsageError(
+            f"--draft-checkpoint {path}: unsupported speculative method {expected_method!r} for local draft validation"
+        )
     if architectures != expected_arch:
         raise UsageError(
             f"--draft-checkpoint {path}: expected architectures {expected_arch!r} for --speculative-method {expected_method}"
@@ -397,12 +405,17 @@ class Qwen38DenseParameters(RecipeParameters):
             and _expected_speculation_method(context) == "dflash"
             and self.speculation.method != "dflash"
         ):
+            default_27b_draft_tokens = RECIPE.parameters.speculation.draft_tokens
             return replace(
                 self,
                 speculation=replace(
                     self.speculation,
                     method="dflash",
-                    draft_tokens=15 if self.speculation.draft_tokens == 7 else self.speculation.draft_tokens,
+                    draft_tokens=(
+                        _MMFLASH_DEFAULT_DRAFT_TOKENS
+                        if self.speculation.draft_tokens == default_27b_draft_tokens
+                        else self.speculation.draft_tokens
+                    ),
                     supported_methods=("dflash",),
                 ),
             )
@@ -878,8 +891,8 @@ QWEN35_9B_RECIPE = Recipe(
         max_concurrency_limit=64,
         prefill_chunk=4096,
         speculation=SpeculationParameters(
-            draft_tokens=15,
-            max_draft_tokens=15,
+            draft_tokens=_MMFLASH_DEFAULT_DRAFT_TOKENS,
+            max_draft_tokens=_MMFLASH_DEFAULT_DRAFT_TOKENS,
             token_capacity=128,
             packed_verification=True,
             graph_budget=64,

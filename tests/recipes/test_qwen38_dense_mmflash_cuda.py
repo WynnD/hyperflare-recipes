@@ -196,8 +196,10 @@ def test_mmflash_context_paged_kv_writes_compiled_graph_parity(tmp_path, monkeyp
         memory_capacity=torch.tensor([rows, num_pages], device=device, dtype=torch.int64),
     )
 
-    torch.manual_seed(6812)
-    auxiliary = torch.randn((width * rows, hidden * 5), device=device, dtype=torch.bfloat16)
+    ctx_gen = torch.Generator(device="cpu").manual_seed(6812)
+    auxiliary = torch.randn((width * rows, hidden * 5), generator=ctx_gen, dtype=torch.float32).to(
+        device=device, dtype=torch.bfloat16
+    )
     metadata = replace(
         Metadata.allocate(width * rows, rows, 4, device, samples=width * rows),
         rotary_positions=torch.zeros((width * rows, 3), dtype=torch.int64, device=device),
@@ -270,7 +272,11 @@ def test_mmflash_context_paged_kv_writes_compiled_graph_parity(tmp_path, monkeyp
             )
             row_counts = torch.tensor([accepted, 16 - accepted, min(accepted, 4), 16], device=device, dtype=torch.int32)
             counts.copy_(row_counts)
-            auxiliary.normal_(std=0.25)
+            auxiliary.copy_(
+                (torch.randn(auxiliary.shape, generator=ctx_gen, dtype=torch.float32) * 0.25).to(
+                    device=device, dtype=torch.bfloat16
+                )
+            )
             sentinel = 3.0
             for tensor in caches.values():
                 tensor.fill_(sentinel)
@@ -345,9 +351,17 @@ def test_mmflash_draft_and_noncausal_tail_attention_compiled_graph_parity(
     model_cfg = _synthetic_target_config(hidden, vocab, draft_cfg)
     weights = SimpleNamespace(config=model_cfg, draft=draft_weights, shard=shard)
 
-    torch.manual_seed(6821)
-    embedding = (torch.randn((vocab, hidden), device=device, dtype=torch.float32) * 0.1).to(torch.bfloat16)
-    head_bf16 = embedding if tied else (torch.randn((vocab, hidden), device=device, dtype=torch.float32) * (hidden ** -0.5)).to(torch.bfloat16)
+    input_gen = torch.Generator(device="cpu").manual_seed(6821)
+    embedding = (torch.randn((vocab, hidden), generator=input_gen, dtype=torch.float32) * 0.1).to(
+        device=device, dtype=torch.bfloat16
+    )
+    head_bf16 = (
+        embedding
+        if tied
+        else (torch.randn((vocab, hidden), generator=input_gen, dtype=torch.float32) * (hidden ** -0.5)).to(
+            device=device, dtype=torch.bfloat16
+        )
+    )
     if head_quant == "mxfp8":
         head = mxfp8_draft_head(head_bf16)
     elif head_quant == "nvfp4":
@@ -357,7 +371,9 @@ def test_mmflash_draft_and_noncausal_tail_attention_compiled_graph_parity(
 
     num_pages = 16
     caches = {
-        f"draft{i}.{kind}": (torch.randn((num_pages, PAGE_TOKENS, 8, 128), device=device) * 0.1).to(torch.float8_e4m3fn)
+        f"draft{i}.{kind}": (
+            torch.randn((num_pages, PAGE_TOKENS, 8, 128), generator=input_gen, dtype=torch.float32) * 0.1
+        ).to(device=device, dtype=torch.float8_e4m3fn)
         for i in range(5)
         for kind in ("key", "value")
     }
@@ -442,67 +458,101 @@ def test_mmflash_draft_and_noncausal_tail_attention_compiled_graph_parity(
         for name, tensor in caches.items():
             assert torch.equal(tensor.view(torch.uint8), saved_caches[name]), (case, name)
 
-        # Compute exact eager PyTorch reference for all 3 active rows (noncausal full history + proposal block).
-        x = F.embedding(ids.reshape(-1), embedding)
-        for layer_idx in range(5):
-            p = f"layers.{layer_idx}."
-            in_norm = _rms(x, raw_tensors[p + "input_layernorm.weight"].to(device))
-            q = F.linear(in_norm, raw_tensors[p + "self_attn.q_proj.weight"].to(device)).view(tokens, 32, 128)
-            k = F.linear(in_norm, raw_tensors[p + "self_attn.k_proj.weight"].to(device)).view(tokens, 8, 128)
-            v = F.linear(in_norm, raw_tensors[p + "self_attn.v_proj.weight"].to(device)).view(tokens, 8, 128)
-            q = _rotary(_rms(q, raw_tensors[p + "self_attn.q_norm.weight"].to(device)), metadata.rotary_positions)
-            k = _rotary(_rms(k, raw_tensors[p + "self_attn.k_norm.weight"].to(device)), metadata.rotary_positions)
-            k_fp8 = k.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-            v_fp8 = v.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        def _eager_reference(
+            weight_map: dict[str, torch.Tensor], *, check_modules: bool
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            x = F.embedding(ids.reshape(-1), embedding)
+            for layer_idx in range(5):
+                p = f"layers.{layer_idx}."
+                in_norm = _rms(x, weight_map[p + "input_layernorm.weight"])
+                q = F.linear(in_norm, weight_map[p + "self_attn.q_proj.weight"]).view(tokens, 32, 128)
+                k = F.linear(in_norm, weight_map[p + "self_attn.k_proj.weight"]).view(tokens, 8, 128)
+                v = F.linear(in_norm, weight_map[p + "self_attn.v_proj.weight"]).view(tokens, 8, 128)
+                q = _rotary(_rms(q, weight_map[p + "self_attn.q_norm.weight"]), metadata.rotary_positions)
+                k = _rotary(_rms(k, weight_map[p + "self_attn.k_norm.weight"]), metadata.rotary_positions)
+                k_fp8 = k.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                v_fp8 = v.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
 
-            attended = torch.zeros((tokens, 32, 128), device=device, dtype=torch.bfloat16)
-            k_hist_pool = caches[f"draft{layer_idx}.key"]
-            v_hist_pool = caches[f"draft{layer_idx}.value"]
-            for row in range(3):
-                start = int(starts[row])
-                q_row = q[row * block_size:(row + 1) * block_size]
-                hist_k_parts, hist_v_parts = [], []
-                for pos in range(start):
-                    pg = int(page_table[row, pos // PAGE_TOKENS])
-                    off = pos % PAGE_TOKENS
-                    hist_k_parts.append(k_hist_pool[pg, off])
-                    hist_v_parts.append(v_hist_pool[pg, off])
-                hist_k = torch.stack(hist_k_parts, dim=0)
-                hist_v = torch.stack(hist_v_parts, dim=0)
-                full_k = torch.cat((hist_k, k_fp8[row * block_size:(row + 1) * block_size]), dim=0).bfloat16().repeat_interleave(4, dim=1)
-                full_v = torch.cat((hist_v, v_fp8[row * block_size:(row + 1) * block_size]), dim=0).bfloat16().repeat_interleave(4, dim=1)
-                scores = torch.einsum("qhd,khd->hqk", q_row.float(), full_k.float()) * (128.0 ** -0.5)
-                attended[row * block_size:(row + 1) * block_size] = torch.einsum(
-                    "hqk,khd->qhd", scores.softmax(-1), full_v.float()
-                ).to(torch.bfloat16)
+                attended = torch.zeros((tokens, 32, 128), device=device, dtype=torch.bfloat16)
+                k_hist_pool = caches[f"draft{layer_idx}.key"]
+                v_hist_pool = caches[f"draft{layer_idx}.value"]
+                for row in range(3):
+                    start = int(starts[row])
+                    q_row = q[row * block_size:(row + 1) * block_size]
+                    hist_k_parts, hist_v_parts = [], []
+                    for pos in range(start):
+                        pg = int(page_table[row, pos // PAGE_TOKENS])
+                        off = pos % PAGE_TOKENS
+                        hist_k_parts.append(k_hist_pool[pg, off])
+                        hist_v_parts.append(v_hist_pool[pg, off])
+                    hist_k = torch.stack(hist_k_parts, dim=0)
+                    hist_v = torch.stack(hist_v_parts, dim=0)
+                    full_k = torch.cat((hist_k, k_fp8[row * block_size:(row + 1) * block_size]), dim=0).bfloat16().repeat_interleave(4, dim=1)
+                    full_v = torch.cat((hist_v, v_fp8[row * block_size:(row + 1) * block_size]), dim=0).bfloat16().repeat_interleave(4, dim=1)
+                    scores = torch.einsum("qhd,khd->hqk", q_row.float(), full_k.float()) * (128.0 ** -0.5)
+                    attended[row * block_size:(row + 1) * block_size] = torch.einsum(
+                        "hqk,khd->qhd", scores.softmax(-1), full_v.float()
+                    ).to(torch.bfloat16)
 
-            attn_out = F.linear(attended.flatten(1), raw_tensors[p + "self_attn.o_proj.weight"].to(device))
-            # Verify each layer's compiled noncausal DFlashAttention and MLP against eager references.
-            _, attn_mod, _, mlp_mod, red_mod = prepared.layers[layer_idx]
-            actual_attn_out = attn_mod(in_norm, metadata)
-            for row in range(3):
-                row_slice = slice(row * block_size, (row + 1) * block_size)
-                layer_attn_err = _relative_l2(actual_attn_out[row_slice], attn_out[row_slice])
-                assert layer_attn_err < op_max_err, (case, layer_idx, row, layer_attn_err)
-            assert torch.all(actual_attn_out[3 * block_size:] == 0), (case, layer_idx, "inactive row")
-            x = x + attn_out
-            post = _rms(x, raw_tensors[p + "post_attention_layernorm.weight"].to(device))
-            gate = F.linear(post, raw_tensors[p + "mlp.gate_proj.weight"].to(device))
-            up = F.linear(post, raw_tensors[p + "mlp.up_proj.weight"].to(device))
-            mlp_out = F.linear(F.silu(gate) * up, raw_tensors[p + "mlp.down_proj.weight"].to(device))
-            actual_mlp_out = red_mod(mlp_mod(post))
-            layer_mlp_err = _relative_l2(actual_mlp_out[: 3 * block_size], mlp_out[: 3 * block_size])
-            assert layer_mlp_err < op_max_err, (case, layer_idx, "mlp", layer_mlp_err)
-            x = x + mlp_out
+                attn_out = F.linear(attended.flatten(1), weight_map[p + "self_attn.o_proj.weight"])
+                if check_modules:
+                    # Verify each layer's compiled noncausal DFlashAttention and MLP against eager references.
+                    _, attn_mod, _, mlp_mod, red_mod = prepared.layers[layer_idx]
+                    actual_attn_out = attn_mod(in_norm, metadata)
+                    for row in range(3):
+                        row_slice = slice(row * block_size, (row + 1) * block_size)
+                        layer_attn_err = _relative_l2(actual_attn_out[row_slice], attn_out[row_slice])
+                        assert layer_attn_err < op_max_err, (case, layer_idx, row, layer_attn_err)
+                    assert torch.all(actual_attn_out[3 * block_size:] == 0), (case, layer_idx, "inactive row")
+                x = x + attn_out
+                post = _rms(x, weight_map[p + "post_attention_layernorm.weight"])
+                gate = F.linear(post, weight_map[p + "mlp.gate_proj.weight"])
+                up = F.linear(post, weight_map[p + "mlp.up_proj.weight"])
+                mlp_out = F.linear(F.silu(gate) * up, weight_map[p + "mlp.down_proj.weight"])
+                if check_modules:
+                    actual_mlp_out = red_mod(mlp_mod(post))
+                    layer_mlp_err = _relative_l2(actual_mlp_out[: 3 * block_size], mlp_out[: 3 * block_size])
+                    assert layer_mlp_err < op_max_err, (case, layer_idx, "mlp", layer_mlp_err)
+                x = x + mlp_out
 
-        ref_hidden = _rms(x, raw_tensors["norm.weight"].to(device))
-        ref_logits = F.linear(ref_hidden, head_bf16)
+            hidden_ref = _rms(x, weight_map["norm.weight"])
+            return hidden_ref, F.linear(hidden_ref, head_bf16)
+
+        bf16_weights = {name: tensor.to(device) for name, tensor in raw_tensors.items()}
+        if online_mxfp8:
+            from b12x.quantization.mxfp8 import dequantize_mxfp8_rows_torch, quantize_mxfp8_rows_torch
+
+            # Quantize and dequantize each eligible draft linear independently so the reference
+            # reflects MXFP8 weight rounding while still validating packed qkv/gate_up layouts.
+            ref_weights: dict[str, torch.Tensor] = {}
+            for name, tensor in bf16_weights.items():
+                if name.startswith("layers.") and tensor.ndim == 2:
+                    encoded = quantize_mxfp8_rows_torch(tensor)
+                    ref_weights[name] = dequantize_mxfp8_rows_torch(
+                        encoded.values, encoded.scale_rows
+                    ).to(torch.bfloat16)
+                else:
+                    ref_weights[name] = tensor
+        else:
+            ref_weights = bf16_weights
+
+        ref_hidden, ref_logits = _eager_reference(ref_weights, check_modules=True)
 
         active = slice(0, 3 * block_size)
         hidden_err = _relative_l2(out_hidden[active], ref_hidden[active])
         logits_err = _relative_l2(out_logits[active], ref_logits[active])
         assert hidden_err < end_max_err, (case, hidden_err)
         assert logits_err < end_max_err, (case, logits_err)
+        if online_mxfp8:
+            bf16_hidden, bf16_logits = _eager_reference(bf16_weights, check_modules=False)
+            hidden_cos = float(
+                F.cosine_similarity(out_hidden[active].float().reshape(-1), bf16_hidden[active].float().reshape(-1), dim=0)
+            )
+            logits_cos = float(
+                F.cosine_similarity(out_logits[active].float().reshape(-1), bf16_logits[active].float().reshape(-1), dim=0)
+            )
+            assert hidden_cos > 0.985, (case, hidden_cos)
+            assert logits_cos > 0.985, (case, logits_cos)
         graph.reset()
 
 

@@ -66,7 +66,12 @@ def _resolve_block_size(text: dict, options: dict) -> int:
 
 @dataclass(frozen=True)
 class DFlashConfig:
-    """Validated full-attention DFlashDraftModel geometry and its target feature contract."""
+    """Validated full-attention DFlashDraftModel geometry and its target feature contract.
+
+    Covers Qwen3-architecture full-attention ``DFlashDraftModel`` checkpoints; this is
+    distinct from the recipe-local sliding-window/sink ``DFlashConfig`` in
+    ``hyperflare_recipes.recipes.mimo_v2.config``.
+    """
 
     text: dict
 
