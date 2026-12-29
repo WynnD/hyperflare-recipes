@@ -11,7 +11,20 @@ import torch
 
 from .dflash2 import DraftScratch, PreparedContext, PreparedDraft
 from .dflash2_geometry import conv_geometry
+from .parallel_draft import PreparedParallelDraftRound
 from .speculation import SpeculativeRngState
+
+
+class PreparedDFlash2Round(PreparedParallelDraftRound):
+    """Prepared parallel-draft round that forwards page rebinding to its target decoder."""
+
+    def rebind_pages(self, _pages=None):
+        """Rebind KV page storage on the target decoder when it implements ``rebind_pages``."""
+        if self.decoder is None:
+            return
+        rebind = getattr(self.decoder, "rebind_pages", None)
+        if rebind is not None:
+            rebind()
 
 
 class ParallelDraftPreparation:
@@ -27,7 +40,7 @@ class ParallelDraftPreparation:
                  vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None,
                  final_logit_softcapping=None, selector_softcap_mode="before_correction",
                  valid_vocabulary=None, embedding_norm_weight=None,
-                 head_activation_mode="a16"):
+                 head_activation_mode="a16", convolution_runtime=None, shortlist_top_k=None):
         width = verification_width if study_width is None else study_width
         if type(width) is not int or not 1 <= width <= 16:
             raise ValueError(f"{self._label} verification capacity must be an integer in [1,16]")
@@ -71,15 +84,15 @@ class ParallelDraftPreparation:
             valid_vocabulary=valid_vocabulary,
             embedding_norm_weight=embedding_norm_weight,
             head_activation_mode=head_activation_mode,
+            convolution_runtime=convolution_runtime,
+            shortlist_top_k=shortlist_top_k,
         )
 
     def _configure_draft(self, **kwargs):
         raise NotImplementedError
 
     def round(self, batch, width, name, *, target_token_capacity=None):
-        from .parallel_draft import PreparedParallelDraftRound
-
-        operation = PreparedParallelDraftRound(self, batch, width, name,
+        operation = PreparedDFlash2Round(self, batch, width, name,
             target_token_capacity=target_token_capacity, forwards=self.forwards)
         operation.prepare()
         self.owners.append(operation)
@@ -124,6 +137,8 @@ def configure_dflash2_draft(
     valid_vocabulary,
     embedding_norm_weight,
     head_activation_mode,
+    convolution_runtime=None,
+    shortlist_top_k=None,
     **_unused,
 ):
     """Build DFlash2 forward factories and scratch after validating window and conv bounds."""
@@ -149,6 +164,8 @@ def configure_dflash2_draft(
             shortlist_only=shortlist_only,
             shortlist_runtime=shortlist_runtime,
             head_activation_mode=head_activation_mode,
+            convolution_runtime=convolution_runtime,
+            shortlist_top_k=shortlist_top_k,
         ),
         markov=None,
     )
