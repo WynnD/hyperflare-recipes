@@ -529,8 +529,6 @@ class DecodeFusionPolicy:
     markov_batched_opt: int = 3
     draft_head_auto_act: bool = False
     draft_head_act_scale: float = 1.0
-    verify_score_block: int = 2048
-    verify_correction_block: int = 256
     logprob_single_exchange: bool = False
     single_row_commit: bool = False
 
@@ -1173,8 +1171,6 @@ class DeepSeek41TP3Policy:
                 deferred_vocab_norm=use_vp,
                 markov_batched_opt=3,
                 draft_head_auto_act=True,
-                verify_score_block=2048,
-                verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
                 persistent_decode=True,
@@ -1287,8 +1283,6 @@ class DeepSeek41TP3Policy:
                 deferred_vocab_norm=use_vp,
                 markov_batched_opt=3,
                 draft_head_auto_act=True,
-                verify_score_block=2048,
-                verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
                 persistent_decode=True,
@@ -1363,8 +1357,6 @@ class DeepSeek41TP3Policy:
                 deferred_vocab_norm=use_vp,
                 markov_batched_opt=3,
                 draft_head_auto_act=True,
-                verify_score_block=2048,
-                verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
                 roce_l2_prefetch=True,
@@ -1498,8 +1490,6 @@ class DeepSeek41TP3Policy:
                 deferred_vocab_norm=use_vp,
                 markov_batched_opt=3,
                 draft_head_auto_act=True,
-                verify_score_block=2048,
-                verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
                 persistent_decode=not is_sm121,
@@ -1587,8 +1577,6 @@ class DeepSeek41TP3Policy:
                 deferred_vocab_norm=use_vp,
                 markov_batched_opt=3,
                 draft_head_auto_act=True,
-                verify_score_block=2048,
-                verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
             )
