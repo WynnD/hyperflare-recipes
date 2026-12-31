@@ -20,15 +20,18 @@
 #   where <mode> is one of `tp2`, `split`, `tp1`.
 #
 # Reference half-VRAM `split` slot flags for Flare 0.8.0 (gb202-tp2-pool on 2x 96 GiB SM120, 122 GiB RAM):
-#   # Optional dual-NVMe per-rank striping (avoids 2-rank O_DIRECT contention on 1 SSD; Flare rejects symlinks):
+#   # Optional symmetrical dual-NVMe striping (avoids 2-rank O_DIRECT contention on 1 SSD; Flare rejects symlinks):
 #   #   bind-mount /path/to/second-nvme/shard-01/extents-experts-seg-000..039.safetensors
-#   #   -> /model/weights/shard-01/extents-experts-seg-000..039.safetensors:ro
+#   #     -> /model/weights/shard-01/extents-experts-seg-000..039.safetensors:ro
+#   #   bind-mount /path/to/second-nvme/shard-00/engram-{0,1}-weights.safetensors
+#   #     -> /model/weights/shard-00/engram-{0,1}-weights.safetensors:ro
 #   flare run /path/to/core/model.safetensors \
 #     --deployment gb202-tp2-pool --gpus 0,1 --host 0.0.0.0 --port 8000 \
 #     --served-model-name DeepSeek-V4.1-Flash \
 #     --max-concurrency 16 --mtp-draft-tokens 7 --scheduler-policy balanced \
 #     --memory-limit 47G --pool-vram 30G --pool-ram 42G \
 #     --embedding-table-storage disk --embedding-table-cache-size 8G \
+#     --embedding-table-workers 4 \
 #     --prefix-cache-memory 4G --kv-cache-limit memory --kv-cache-extend off
 set -euo pipefail
 

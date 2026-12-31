@@ -250,11 +250,11 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   remaining free VRAM on both cards to KV pages. On a 2×96 GiB RTX PRO 6000
   Blackwell host (97,887 MiB total VRAM per card, 122 GiB host RAM) serving a
   TrellisMX 2.65 bpw `gb202-tp2-pool` deployment under Flare 0.8.0 with
-  `--gpus 0,1 --max-concurrency 16 --mtp-draft-tokens 7 --memory-limit 47G --pool-vram 30G --pool-ram 42G --embedding-table-storage disk --embedding-table-cache-size 8G --prefix-cache-memory 4G --kv-cache-limit memory --kv-cache-extend off`,
+  `--gpus 0,1 --max-concurrency 16 --mtp-draft-tokens 7 --memory-limit 47G --pool-vram 30G --pool-ram 42G --embedding-table-storage disk --embedding-table-cache-size 8G --embedding-table-workers 4 --prefix-cache-memory 4G --kv-cache-limit memory --kv-cache-extend off`,
   each GPU stays within the 47 GiB occupied cap (13.45 GiB fixed model and
   context allocations, 30.00 GiB `tiered_moe_device_pool` / 60.00 GiB aggregate
-  VRAM expert pool, and 3.20 GiB KV cache yielding 3,793,280 pure-VRAM KV
-  tokens and 898 shared snapshot slots), leaving ~48.3 GiB free per GPU and
+  VRAM expert pool, and 3.20 GiB KV cache yielding ~3.79M pure-VRAM KV tokens
+  and 895–898 shared snapshot slots), leaving ~48.3 GiB free per GPU and
   ~42 GiB host RAM available for a co-resident TP2 workload. Because
   `--memory-limit 47G` bounds per-process occupied VRAM rather than reserving a
   fixed free tail, startup succeeds in either boot order as long as each card
@@ -262,19 +262,32 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   164.53 GiB routed-expert extent set (here 60 GiB VRAM + 42 GiB RAM = 102 GiB,
   leaving 62.53 GiB on NVMe), both TP ranks issue concurrent ~490 KiB
   `O_DIRECT` `io_uring` reads against `weights/shard-00/extents-experts-seg-*`
-  and `weights/shard-01/extents-experts-seg-*`. Placing both shards on one PCIe
-  4.0 NVMe drive saturates the single drive (`aqu-sz` ~454, `r_await` 122.6 ms,
-  1.83 GB/s aggregate, 1,099–1,308 tok/s cold prefill). Striping Rank 1's 40
+  and `weights/shard-01/extents-experts-seg-*`, alongside 4 KiB disk-backed
+  Engram reads against `weights/shard-{00,01}/engram-{0,1}-weights.safetensors`
+  (Engram scales remain resident in RAM at 5.72 GiB). Placing all shards on one
+  PCIe 4.0 NVMe drive saturates the single drive (`aqu-sz` ~454, `r_await`
+  122.6 ms, 1.83 GB/s aggregate, 1,099–1,308 tok/s cold prefill). Symmetrical
+  dual-NVMe striping via read-only Docker `-v` file bind-mounts (regular file
+  mounts rather than symlinks, which Flare rejects) places Rank 1's 40 MoE
   extent files (`weights/shard-01/extents-experts-seg-000..039.safetensors`,
-  82.27 GiB) onto a second NVMe drive via read-only Docker `-v` file
-  bind-mounts (regular file mounts rather than symlinks, which Flare rejects)
-  gives each rank its own NVMe controller, lifting sustained aggregate read
+  82.27 GiB) and Rank 0's two Engram weight files
+  (`weights/shard-00/engram-{0,1}-weights.safetensors`, 91.56 GiB) on a second
+  NVMe drive while Rank 0 MoE extents and Rank 1 Engram weights stay on the
+  primary NVMe drive. Striping MoE extents lifts sustained aggregate read
   bandwidth to 10.97 GB/s (5.49 GB/s per drive, `r_await` 6.0–9.7 ms) and
   95.5K-token cold prefill to 3,649.8 tok/s while co-resident with a second
-  ~32 GiB/GPU TP2 model. A reference `llama-swap` mode-switching helper
-  (`toggle`, `small`, `full`, `solo`, `status`) that keeps a single canonical
-  served model ID across resident TP2, half-VRAM pooled TP2, and single-GPU
-  pooled TP1 slots lives at `scripts/ds41f_llama_swap_mode.sh`.
+  ~32 GiB/GPU TP2 model; adding the `shard-00` Engram bind-mounts with
+  `--embedding-table-workers 4` (splitting the fixed 128-entry `io_uring`
+  budget into four `QD=32` lanes so gathers above 32 reads issue concurrently
+  to both drives instead of serializing file 0 ahead of file 1) balances both
+  drives 50/50 under concurrent C=2 load (25.1K / 25.4K IOPS, 5.30 / 5.34 GB/s
+  sustained, 12.21 GB/s peak) and holds foreground Engram disk gather wait
+  (`flare_engram_gather_source_nanoseconds_total{source="disk"}`) to 1.81 s out
+  of 115.9 s GPU replay (1.56%) with zero extra VRAM or host RAM. A reference
+  `llama-swap` mode-switching helper (`toggle`, `small`, `full`, `solo`,
+  `status`) that keeps a single canonical served model ID across resident TP2,
+  half-VRAM pooled TP2, and single-GPU pooled TP1 slots lives at
+  `scripts/ds41f_llama_swap_mode.sh`.
 - **Prepared-weight rebuild (`ignition rebuild`):** `deepseek41` implements
   `RECIPE.rebuild` via `PreparedWeightImporter` for resident MXFP4 / CSF cores
   (including DSpark speculation, steering sidecars, vision, and shared Engram
