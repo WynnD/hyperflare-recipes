@@ -242,6 +242,27 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient
   memory for continuation rows).
+- **Co-resident SM120 2×96 GB TP2 pool serving (`gb202-tp2-pool`):** To run a
+  pooled TP2 DeepSeek-V4.1-Flash deployment alongside a second TP2 workload
+  across the same two 96 GiB SM120 GPUs, pass an explicit per-GPU occupied
+  ceiling with `--memory-limit` in addition to `--pool-vram`; omitting
+  `--memory-limit` while `--kv-cache-limit memory` is active allocates all
+  remaining free VRAM on both cards to KV pages. On a 2×96 GiB RTX PRO 6000
+  Blackwell host (97,887 MiB total VRAM per card, 122 GiB host RAM) serving a
+  TrellisMX 2.65 bpw `gb202-tp2-pool` deployment under Flare 0.8.0 with
+  `--gpus 0,1 --max-concurrency 16 --mtp-draft-tokens 7 --memory-limit 47G --pool-vram 28G --pool-ram 42G --embedding-table-storage disk --embedding-table-cache-size 8G --prefix-cache-memory 4G --kv-cache-limit memory --kv-cache-extend off`,
+  each GPU occupies 47,885–47,891 MiB (~46.77 GiB: 13.45 GiB fixed model and
+  context allocations, 28.00 GiB `tiered_moe_device_pool` / 56.00 GiB aggregate
+  VRAM expert pool, and 5.20 GiB KV cache yielding 6,204,032 pure-VRAM KV
+  tokens and 1,467 shared snapshot slots), leaving 49,420–49,426 MiB (~48.26
+  GiB) free per GPU and ~42 GiB host RAM available for a co-resident TP2
+  workload. Because `--memory-limit 47G` bounds per-process occupied VRAM
+  rather than reserving a fixed free tail, startup succeeds in either boot
+  order as long as each card has at least 47 GiB free. A reference `llama-swap`
+  mode-switching helper (`toggle`, `small`, `full`, `solo`, `status`) that
+  keeps a single canonical served model ID across resident TP2, half-VRAM
+  pooled TP2, and single-GPU pooled TP1 slots lives at
+  `scripts/ds41f_llama_swap_mode.sh`.
 - **Prepared-weight rebuild (`ignition rebuild`):** `deepseek41` implements
   `RECIPE.rebuild` via `PreparedWeightImporter` for resident MXFP4 / CSF cores
   (including DSpark speculation, steering sidecars, vision, and shared Engram
